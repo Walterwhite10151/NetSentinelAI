@@ -1,0 +1,12 @@
+# NetSentinel AI 2.0 - Core & Shared Dependencies
+# Cross-platform compatible (Windows, Linux, macOS)
+
+numpy>=1.26.0
+pandas>=2.2.0
+scikit-learn>=1.5.0
+xgboost>=2.1.0
+shap>=0.46.0
+pydantic>=2.7.0
+joblib>=1.4.0
+streamlit>=1.36.0
+pytest>=8.2.0
