@@ -10,3 +10,12 @@ pydantic>=2.7.0
 joblib>=1.4.0
 streamlit>=1.36.0
 pytest>=8.2.0
+
+# Network packet capture (Layer 1 - Vivek)
+# Platform requirements:
+# - Windows: Install Npcap (https://npcap.com/) in WinPcap API-compatible mode (Administrator or non-admin capture enabled).
+# - Linux: Install libpcap (e.g., `libpcap-dev`) and run as root or grant `CAP_NET_RAW,CAP_NET_ADMIN` to Python.
+# - macOS: Uses built-in libpcap; requires `sudo` or Wireshark/ChmodBPF access to `/dev/bpf*`.
+scapy>=2.5.0
+# Optional for richer cross-platform NIC address/link-state discovery (falls back to Scapy/OS if omitted):
+# psutil>=5.9.0
