@@ -83,6 +83,10 @@ class CollectorMetrics:
     last_error: str | None = None
     is_running: bool = False
     interface_name: str = "default"
+    packets_processed: int = 0
+    packet_queue_high_water: int = 0
+    flow_queue_high_water: int = 0
+    flows_capacity_evicted: int = 0
 
 
 class NetworkCollector:
@@ -129,10 +133,13 @@ class NetworkCollector:
         self._resolved_interface: InterfaceInfo | None = None
 
         self._packets_captured = 0
+        self._packets_processed = 0
         self._packets_dropped_queue_full = 0
         self._packets_invalid = 0
         self._flows_emitted = 0
         self._flows_dropped_queue_full = 0
+        self._packet_queue_high_water = 0
+        self._flow_queue_high_water = 0
         self._capture_errors = 0
         self._last_error: str | None = None
 
@@ -332,6 +339,7 @@ class NetworkCollector:
         with self._agg_lock:
             active_flows = len(self._flow_aggregator)
             agg_invalid = self._flow_aggregator.invalid_packet_count
+            cap_evicted = self._flow_aggregator.capacity_evicted_count
             tracked_sources = self._window_aggregator.tracked_source_count
 
         backend_dropped: int | None = None
@@ -360,6 +368,10 @@ class NetworkCollector:
                 last_error=self._last_error,
                 is_running=self._running,
                 interface_name=iface_name,
+                packets_processed=self._packets_processed,
+                packet_queue_high_water=self._packet_queue_high_water,
+                flow_queue_high_water=self._flow_queue_high_water,
+                flows_capacity_evicted=cap_evicted,
             )
 
     def _resolve_target_interface(self) -> InterfaceInfo:
@@ -382,37 +394,59 @@ class NetworkCollector:
     def _enqueue_packet(self, packet: ParsedPacket) -> bool:
         try:
             self._packet_queue.put_nowait(packet)
+            qsize = self._packet_queue.qsize()
             with self._state_lock:
                 self._packets_captured += 1
+                if qsize > self._packet_queue_high_water:
+                    self._packet_queue_high_water = qsize
             return True
         except queue.Full:
             with self._state_lock:
                 self._packets_dropped_queue_full += 1
+                self._packet_queue_high_water = self.config.packet_queue_size
             return False
 
     def _process_packet_sync(self, packet: ParsedPacket) -> None:
+        self._process_packet_burst([packet])
+
+    def _process_packet_burst(self, packets: list[ParsedPacket]) -> None:
+        emitted: list[RawNetworkFlow] = []
         with self._agg_lock:
-            flows = self._flow_aggregator.process_packet(packet)
-        if flows:
-            self._enqueue_flows(flows)
+            for pkt in packets:
+                flows = self._flow_aggregator.process_packet(pkt)
+                if flows:
+                    emitted.extend(flows)
+        with self._state_lock:
+            self._packets_processed += len(packets)
+        if emitted:
+            self._enqueue_flows(emitted)
 
     def _enqueue_flows(self, flows: list[RawNetworkFlow]) -> None:
         for flow in flows:
             try:
                 self._flow_queue.put_nowait(flow)
+                qsize = self._flow_queue.qsize()
                 with self._state_lock:
                     self._flows_emitted += 1
+                    if qsize > self._flow_queue_high_water:
+                        self._flow_queue_high_water = qsize
             except queue.Full:
                 with self._state_lock:
                     self._flows_dropped_queue_full += 1
+                    self._flow_queue_high_water = self.config.flow_queue_size
 
     def _drain_packet_queue(self) -> None:
+        burst: list[ParsedPacket] = []
         while True:
             try:
-                pkt = self._packet_queue.get_nowait()
+                burst.append(self._packet_queue.get_nowait())
             except queue.Empty:
                 break
-            self._process_packet_sync(pkt)
+            if len(burst) >= 128:
+                self._process_packet_burst(burst)
+                burst.clear()
+        if burst:
+            self._process_packet_burst(burst)
 
     def _worker_loop(self) -> None:
         poll_interval = self.config.expiration_poll_interval_sec
@@ -421,16 +455,16 @@ class NetworkCollector:
         while not self._stop_event.is_set():
             try:
                 pkt = self._packet_queue.get(timeout=poll_interval)
-                self._process_packet_sync(pkt)
+                burst = [pkt]
                 # Process a bounded burst before checking expiration
                 for _ in range(127):
                     if self._stop_event.is_set():
                         break
                     try:
-                        next_pkt = self._packet_queue.get_nowait()
+                        burst.append(self._packet_queue.get_nowait())
                     except queue.Empty:
                         break
-                    self._process_packet_sync(next_pkt)
+                self._process_packet_burst(burst)
             except queue.Empty:
                 pass
             except Exception as exc:

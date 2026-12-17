@@ -508,8 +508,11 @@ def test_network_collector_protocol_conformance_and_graceful_shutdown() -> None:
 
     metrics = collector.get_metrics()
     assert metrics.packets_captured == 4
+    assert metrics.packets_processed == 4
     assert metrics.flows_emitted == 2
     assert metrics.packets_dropped_queue_full == 0
+    assert metrics.packet_queue_high_water >= 1
+    assert metrics.flow_queue_high_water >= 1
     assert metrics.active_flows == 0
 
 
