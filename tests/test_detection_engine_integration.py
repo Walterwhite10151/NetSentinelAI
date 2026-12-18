@@ -42,9 +42,16 @@ def test_end_to_end_detection_pipeline_and_verdicts(
         # 1. Warm up local baseline on normal synthetic traffic
         df_eval, y_eval = generate_synthetic_flows(n_per_class=25, seed=2026)
         normal_df = df_eval[y_eval == "NORMAL"].reset_index(drop=True)
-        warmup_report = engine.analyze_batch(normal_df.iloc[:18])
-        assert warmup_report.total_flows == 18
+        warmup_report = engine.analyze_batch(normal_df.iloc[:24])
+        assert warmup_report.total_flows == 24
         assert warmup_report.results[0].baseline_context.baseline_status == "WARMING_UP"
+        assert (
+            sum(1 for r in warmup_report.results if r.baseline_context.updated_baseline)
+            >= baseline.min_warmup_flows
+        )
+        for r in warmup_report.results:
+            if r.verdict in {Verdict.UNCERTAIN_REVIEW, Verdict.UNKNOWN_OOD}:
+                assert r.baseline_context.updated_baseline is False
 
         # 2. Evaluate held-out normal & attack classes via ProcessedFlowBatch contract
         test_rows = []
