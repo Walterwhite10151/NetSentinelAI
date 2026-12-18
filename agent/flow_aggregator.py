@@ -252,11 +252,18 @@ class FlowAggregator:
         key = make_bidirectional_key(packet)
         acc = self._active_flows.get(key)
 
-        # Enforce 24h (or configured) maximum flow duration before adding packet
-        if acc is not None and (packet.timestamp - acc.first_ts) > self.max_flow_duration_sec:
-            self._active_flows.pop(key, None)
-            emitted.append(self._finalize_flow(acc))
-            acc = None
+        # Enforce idle, FIN-grace, and 24h maximum flow duration limits before adding packet
+        if acc is not None:
+            idle_expired = (packet.timestamp - acc.last_ts) >= self.idle_timeout_sec
+            duration_expired = (packet.timestamp - acc.first_ts) > self.max_flow_duration_sec
+            fin_expired = (
+                acc.fin_first_ts is not None
+                and (packet.timestamp - acc.fin_first_ts) >= self.fin_timeout_sec
+            )
+            if idle_expired or duration_expired or fin_expired:
+                self._active_flows.pop(key, None)
+                emitted.append(self._finalize_flow(acc))
+                acc = None
 
         if acc is None:
             if len(self._active_flows) >= self.max_active_flows:

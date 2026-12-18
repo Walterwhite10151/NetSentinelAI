@@ -166,6 +166,8 @@ class NetworkCollector:
 
     def start(self) -> InterfaceInfo:
         """Resolve the target interface and start passive packet capture + worker thread."""
+        failed_worker: threading.Thread | None = None
+        start_exc: Exception | None = None
         with self._state_lock:
             if self._running:
                 assert self._resolved_interface is not None
@@ -198,19 +200,23 @@ class NetworkCollector:
                 )
             except Exception as exc:
                 self._stop_event.set()
-                worker = self._worker_thread
+                failed_worker = self._worker_thread
                 self._worker_thread = None
                 self._running = False
                 self._resolved_interface = None
                 self._last_error = str(exc)
                 self._capture_errors += 1
                 logger.error("Failed to start capture on interface '%s': %s", iface_info.name, exc)
-                if worker is not None and worker.is_alive():
-                    worker.join(timeout=2.0)
-                raise
+                start_exc = exc
+            else:
+                logger.info("Started passive capture on interface '%s'", iface_info.name)
+                return iface_info
 
-            logger.info("Started passive capture on interface '%s'", iface_info.name)
-            return iface_info
+        # Join worker outside _state_lock so worker error handlers cannot contend with startup rollback
+        if failed_worker is not None and failed_worker.is_alive():
+            failed_worker.join(timeout=2.0)
+        assert start_exc is not None
+        raise start_exc
 
     def stop(self, flush: bool | None = None, timeout: float = 3.0) -> None:
         """Gracefully stop capture, drain queued packets, and release all resources."""
@@ -290,9 +296,10 @@ class NetworkCollector:
             raise ValueError("timeout_sec must be >= 0.0.")
 
         # Auto-start live capture only if never stopped and idle with no buffered packets or flows
+        with self._state_lock:
+            should_check_autostart = not self._running and not self._stopped_by_user
         if (
-            not self.is_running
-            and not self._stopped_by_user
+            should_check_autostart
             and self._flow_queue.empty()
             and self._packet_queue.empty()
         ):
@@ -342,11 +349,13 @@ class NetworkCollector:
             cap_evicted = self._flow_aggregator.capacity_evicted_count
             tracked_sources = self._window_aggregator.tracked_source_count
 
+        with self._state_lock:
+            backend = self._backend
         backend_dropped: int | None = None
         backend_ignored: int | None = None
-        if self._backend is not None:
+        if backend is not None:
             try:
-                stats = self._backend.get_stats()
+                stats = backend.get_stats()
                 backend_dropped = stats.get("packets_dropped")
                 backend_ignored = stats.get("ignored_packets")
             except Exception:

@@ -767,3 +767,91 @@ def test_raw_network_flow_downstream_canonical_schema_compatibility() -> None:
     assert len(row) == len(CANONICAL_FEATURE_NAMES) == 28
     matrix = validate_feature_matrix([row], check_bounds=True)
     assert matrix.shape == (1, 28)
+
+
+def test_window_aggregator_port_scan_o1_and_out_of_order_recovery() -> None:
+    """Verify high-volume port scans remain fast (no O(P^2) scan) and out-of-order eviction recovers."""
+    win = WindowAggregator(window_seconds=60.0, max_tracked_sources=16)
+
+    for port in range(1, 5001):
+        count = win.record("198.51.100.10", port, timestamp=1000.0 + port * 0.001)
+    assert count == 5000
+    assert win.get_unique_port_count("198.51.100.10", now=1005.0) == 5000
+
+    # Insert an out-of-order port still within window (1005.0 - 60.0 = 945.0), then advance past its expiry
+    assert win.record("198.51.100.10", 60000, timestamp=960.0) == 5001
+    # At t=1025.0, cutoff=965.0 -> port 60000 (ts=960.0) expires while 1..5000 (ts>=1000.001) remain
+    assert win.record("198.51.100.10", 60001, timestamp=1025.0) == 5001
+    assert win.get_unique_port_count("198.51.100.10", now=1025.0) == 5001
+    assert win._sources["198.51.100.10"].has_out_of_order is False
+
+
+def test_flow_aggregator_splits_idle_and_fin_gaps_without_manual_flush() -> None:
+    """Verify offline PCAP replay splits flows on idle_timeout_sec and fin_timeout_sec inside process_packet."""
+    agg = FlowAggregator(idle_timeout_sec=60.0, fin_timeout_sec=2.0)
+
+    # Same UDP 5-tuple separated by 300s must split into two flows
+    assert agg.process_packet(_udp_pkt(1000.0, dst_port=53, ip_len=64)) == []
+    split_idle = agg.process_packet(_udp_pkt(1300.0, dst_port=53, ip_len=80))
+    assert len(split_idle) == 1
+    assert split_idle[0].total_fwd_packets == 1
+    assert split_idle[0].total_fwd_bytes == 64
+    assert split_idle[0].flow_duration_ms == 0.0
+
+    # Active flow holds only the new packet
+    remaining = agg.flush_all()
+    assert len(remaining) == 1
+    assert remaining[0].total_fwd_packets == 1
+    assert remaining[0].total_fwd_bytes == 80
+
+    # Half-closed TCP FIN followed by a reused 5-tuple packet after fin_timeout_sec splits cleanly
+    assert agg.process_packet(_tcp_pkt(2000.0, syn=True, ip_len=60)) == []
+    assert agg.process_packet(_tcp_pkt(2000.1, fin=True, ack=True, ip_len=52)) == []
+    split_fin = agg.process_packet(_tcp_pkt(2005.0, syn=True, ip_len=60))
+    assert len(split_fin) == 1
+    assert split_fin[0].fin_count == 1
+    assert split_fin[0].total_fwd_packets == 2
+    assert len(agg) == 1
+
+
+def test_ipv6_tso_zero_plen_fallback_and_clamping() -> None:
+    """Verify IPv6 TSO/GSO plen==0 falls back to len(ip_layer) and clamps to 65535."""
+    class _FakeIpv6ZeroPlen:
+        def __init__(self, actual_len: int) -> None:
+            self.src = "2001:db8::10"
+            self.dst = "2001:db8::20"
+            self.plen = 0
+            self.nh = 6
+            self._actual_len = actual_len
+
+        def __len__(self) -> int:
+            return self._actual_len
+
+    tcp_layer = SimpleNamespace(sport=443, dport=55555, flags="A")
+
+    pkt_tso = SimpleNamespace(
+        time=500.0,
+        haslayer=lambda name: name in ("IPv6", "TCP"),
+        getlayer=lambda name: _FakeIpv6ZeroPlen(72_000) if name == "IPv6" else tcp_layer,
+    )
+    parsed_tso = parse_scapy_packet(pkt_tso, interface_name="eth0")
+    assert parsed_tso is not None
+    assert parsed_tso.ip_len == 65_535
+
+    pkt_small_tso = SimpleNamespace(
+        time=501.0,
+        haslayer=lambda name: name in ("IPv6", "TCP"),
+        getlayer=lambda name: _FakeIpv6ZeroPlen(128) if name == "IPv6" else tcp_layer,
+    )
+    parsed_small = parse_scapy_packet(pkt_small_tso, interface_name="eth0")
+    assert parsed_small is not None
+    assert parsed_small.ip_len == 128
+
+    pkt_hdr_only = SimpleNamespace(
+        time=502.0,
+        haslayer=lambda name: name in ("IPv6", "TCP"),
+        getlayer=lambda name: _FakeIpv6ZeroPlen(40) if name == "IPv6" else tcp_layer,
+    )
+    parsed_hdr = parse_scapy_packet(pkt_hdr_only, interface_name="eth0")
+    assert parsed_hdr is not None
+    assert parsed_hdr.ip_len == 40

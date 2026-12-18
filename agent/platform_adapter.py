@@ -214,11 +214,15 @@ def parse_scapy_packet(packet: Any, interface_name: str = "default") -> ParsedPa
         if not src_ip or not dst_ip:
             return None
 
-        # L3 total length excluding L2 header (handle TSO ip.len == 0 offload edge case)
+        # L3 total length excluding L2 header (handle TSO ip.len/ipv6.plen == 0 offload edge case)
         if is_ipv6:
             plen = getattr(ip_layer, "plen", None)
-            if plen is not None and int(plen) >= 0:
+            if plen is not None and int(plen) > 0:
                 ip_len = 40 + int(plen)
+            elif hasattr(ip_layer, "__len__") and len(ip_layer) > 40:
+                ip_len = len(ip_layer)
+            elif plen is not None and int(plen) == 0:
+                ip_len = 40
             elif hasattr(ip_layer, "__len__"):
                 ip_len = len(ip_layer)
             else:

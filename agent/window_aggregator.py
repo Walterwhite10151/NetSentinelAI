@@ -15,6 +15,7 @@ class _SourcePortWindow:
 
     ports: OrderedDict[int, float] = field(default_factory=OrderedDict)
     latest_ts: float = 0.0
+    has_out_of_order: bool = False
 
 
 class WindowAggregator:
@@ -83,6 +84,8 @@ class WindowAggregator:
             if existing_ts is None or now >= existing_ts:
                 state.ports[dst_port] = now
                 state.ports.move_to_end(dst_port)
+                if now < state.latest_ts:
+                    state.has_out_of_order = True
 
             while len(state.ports) > self.max_ports_per_source:
                 state.ports.popitem(last=False)
@@ -168,17 +171,31 @@ class WindowAggregator:
 
     @staticmethod
     def _evict_expired_ports(state: _SourcePortWindow, cutoff: float) -> None:
-        # Ports are kept roughly ordered by recency; also guard any out-of-order entries.
+        # Ports are kept ordered by recency in the normal monotonic path (O(1) amortized).
         while state.ports:
             oldest_port, oldest_ts = next(iter(state.ports.items()))
             if oldest_ts < cutoff:
                 state.ports.pop(oldest_port)
             else:
                 break
-        if state.ports and min(state.ports.values()) < cutoff:
-            stale = [port for port, ts in state.ports.items() if ts < cutoff]
+        # Only perform a linear sweep when out-of-order timestamps have been recorded.
+        if state.has_out_of_order:
+            if not state.ports:
+                state.has_out_of_order = False
+                return
+            stale: list[int] = []
+            prev_ts = -1.0
+            still_out_of_order = False
+            for port, ts in state.ports.items():
+                if ts < cutoff:
+                    stale.append(port)
+                else:
+                    if ts < prev_ts:
+                        still_out_of_order = True
+                    prev_ts = ts
             for port in stale:
                 state.ports.pop(port, None)
+            state.has_out_of_order = still_out_of_order and bool(state.ports)
 
 
 __all__ = ["WindowAggregator"]
