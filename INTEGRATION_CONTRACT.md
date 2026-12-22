@@ -35,6 +35,7 @@ Divy's preprocessor implements `PreprocessorProtocol.transform(flows: Sequence[R
 - `schema_hash: str` (must match `CANONICAL_SCHEMA_HASH`)
 - `records: list[FlowMetadata]` (preserving `flow_id`, `timestamp_utc`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `protocol`, `host_scope`)
 - `features: list[list[float]]` or validated `(N, 28)` finite `float64` matrix aligned column-for-column with `CANONICAL_FEATURE_NAMES`.
+- **Empty-batch handling:** `PreprocessorProtocol.transform([])` (and batches where every row is rejected by preprocessing policy) returns an empty `ProcessedFlowBatch(records=[], features=[])` preserving `schema_version` and `schema_hash`. Because `DetectionEngine.analyze_batch()` raises `SchemaValidationError` on 0-row batches, callers **must** check `if batch.records:` before invoking `analyze_batch()`.
 
 *Direct convenience:* `DetectionEngine.analyze_batch()` accepts either a `ProcessedFlowBatch` OR a `pandas.DataFrame` with canonical columns + optional metadata for testing and offline evaluation.
 

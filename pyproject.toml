@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
 authors = [
-    {name = "Martin Patel", role = "Project Lead & ML Architecture"}
+    {name = "Martin Patel"}  # Project Lead & ML Architecture
 ]
 dependencies = [
     "numpy>=1.26.0",
@@ -34,4 +34,4 @@ pythonpath = ["."]
 addopts = "-v --tb=short"
 
 [tool.setuptools.packages.find]
-include = ["detection*"]
+include = ["detection*", "agent*", "data_pipeline*"]
