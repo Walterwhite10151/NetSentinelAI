@@ -11,18 +11,18 @@ This document defines the strict module boundaries, data contracts, Python `Prot
 
 | Team Member | Assigned Subsystem | Responsibilities | Does NOT Implement |
 |---|---|---|---|
-| **Vivek** | Network Collector | Cross-platform packet/flow capture, bidirectional flow assembly, rolling port-count window, emits `RawNetworkFlow` | ML inference, feature scaling, Streamlit UI |
-| **Divy** | Feature Engineering & Preprocessing | Transforms `RawNetworkFlow` -> sanitized 28-feature `ProcessedFlowBatch` matching `FEATURE_SCHEMA.md` | Packet capture, model training, decision rules |
-| **Martin Patel** | Architecture & Central ML Detection Engine | `detection/` package, 5 ML/anomaly models, `ModelManager`, `DecisionEngine`, `LocalBaselineTracker`, `ShapExplainer`, integration contracts | Live packet sniffer, full dataset ETL, threshold search harness, Streamlit UI |
+| **Vivek** | Network Collector (`agent/`) | Cross-platform packet/flow capture, bidirectional flow assembly, rolling port-count window, emits `RawNetworkFlow` | ML inference, feature scaling, Streamlit UI |
+| **Krish** | Dataset Engineering, Feature Engineering & Preprocessing (`data_pipeline/`) | Dataset ETL/splitting/monitoring/OOD stats, transforms `RawNetworkFlow` -> sanitized 28-feature `ProcessedFlowBatch` matching `FEATURE_SCHEMA.md` | Packet capture, model training, decision rules |
+| **Martin Patel** | Architecture & Central ML Detection Engine (`detection/`) | `detection/` package, 5 ML/anomaly models, `ModelManager`, `DecisionEngine`, `LocalBaselineTracker`, `ShapExplainer`, integration contracts | Live packet sniffer, full dataset ETL, threshold search harness, Streamlit UI |
 | **Ayush** | Model Evaluation & Threshold Optimization | Evaluates model bundles on held-out/cross-environment datasets, calibrates probabilities, tunes `DecisionPolicy` weights & thresholds | Live detection engine, local SQLite baseline |
-| **Krish** | Streamlit Dashboard & Packaging | Consumes `DetectionResult` stream / alert store, renders alerts, verdicts, uncertainty & SHAP drivers, packages app for Win/Linux/macOS | ML models, decision math, packet capture |
+| **Divy** | Streamlit Dashboard & Packaging | Consumes `DetectionResult` stream / alert store, renders alerts, verdicts, uncertainty & SHAP drivers, packages app for Win/Linux/macOS | ML models, decision math, packet capture |
 
 ---
 
 ## 2. Standardized Data Contracts (`detection/contracts.py`)
 
 ### 2.1 Collector -> Preprocessor (`RawNetworkFlow`)
-Vivek's collector emits `RawNetworkFlow` records containing:
+Vivek's collector (`agent.NetworkCollector` / `agent.FlowAggregator`) emits `RawNetworkFlow` records containing:
 - `flow_id: str` (UUID or deterministic 5-tuple+start hash)
 - `timestamp_utc: datetime`
 - `src_ip: str`, `dst_ip: str`, `src_port: int`, `dst_port: int`, `protocol: str` (`"TCP"|"UDP"|"ICMP"|"OTHER"`)
@@ -30,7 +30,7 @@ Vivek's collector emits `RawNetworkFlow` records containing:
 - Raw bidirectional packet/byte/IAT/TCP-flag counters using **O(1) running summary accumulators** (mean/std/min/max, no unbounded per-packet lists), IP-layer byte totals (`L3+L4+payload`), and rolling `src_unique_dst_ports_window: int`
 
 ### 2.2 Preprocessor -> Detection Engine (`ProcessedFlowBatch`)
-Divy's preprocessor implements `PreprocessorProtocol.transform(flows: Sequence[RawNetworkFlow]) -> ProcessedFlowBatch`:
+Krish's preprocessor (`data_pipeline.FlowPreprocessor`) implements `PreprocessorProtocol.transform(flows: Sequence[RawNetworkFlow]) -> ProcessedFlowBatch`:
 - `schema_version: str` (must equal `"2.0.0"`)
 - `schema_hash: str` (must match `CANONICAL_SCHEMA_HASH`)
 - `records: list[FlowMetadata]` (preserving `flow_id`, `timestamp_utc`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `protocol`, `host_scope`)
@@ -55,7 +55,7 @@ Ayush's evaluation pipeline implements `EvaluatorProtocol` and supplies/updates 
 - `local_drift_z_threshold: float` (SQLite local baseline z-score threshold)
 
 ### 2.4 Detection Engine -> Dashboard (`DetectionResult` & `BatchDetectionReport`)
-Martin's `DetectionEngine` returns `BatchDetectionReport` containing a `DetectionResult` per flow for Krish's dashboard:
+Martin's `DetectionEngine` returns `BatchDetectionReport` containing a `DetectionResult` per flow for Divy's dashboard:
 - `flow_id: str`, `timestamp_utc: datetime`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `protocol`
 - `verdict: Verdict` (`NORMAL`, `MALICIOUS`, `UNUSUAL_BEHAVIOUR`, `UNKNOWN_OOD`, `UNCERTAIN_REVIEW`)
 - `attack_category: str | None` (`DOS_DDOS`, `PORT_SCAN`, `BRUTE_FORCE`, `BOTNET`, `WEB_ATTACK`, `UNKNOWN_ATTACK`, or `None`)
