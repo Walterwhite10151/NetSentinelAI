@@ -21,6 +21,7 @@ dependencies = [
     "pydantic>=2.7.0",
     "joblib>=1.4.0",
     "streamlit>=1.36.0",
+    "scapy>=2.5.0",
 ]
 
 [project.optional-dependencies]

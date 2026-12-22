@@ -42,10 +42,25 @@ htmlcov/
 models/*.joblib
 models/*.json
 models/*.ubj
+models/*/
 data/raw/
 data/processed/
+data/prepared/
+datasets/
+prepared/
+*.pcap
+*.pcapng
+*.cap
+*.npz
 logs/
 *.log
+
+# Credentials & secrets
+.env
+.env.*
+*.pem
+*.key
+secrets.*
 
 # IDE & OS
 .vscode/
