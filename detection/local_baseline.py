@@ -1,21 +1,28 @@
-"""SQLite-backed local behavioural baseline tracker with warm-up and anti-poisoning guards.
+"""SQLite-backed per-device behavioural baseline tracker with warm-up, categorical novelty & anti-poisoning guards.
 
 Design invariants:
 - Cross-platform local persistence using standard Python sqlite3 and pathlib.
-- Per-device behavioural partitioning using stable identifiers (``device_id`` / MAC
-  alias mapping) rather than relying solely on ephemeral DHCP IP addresses; NAT,
-  shared-gateway, and IP-churn limitations are explicitly surfaced via ``identity_source``.
-- Bounded memory & SQLite footprint via O(1) online Welford/EWMA accumulators per
-  canonical feature plus LRU/oldest-least-observed eviction at ``max_tracked_scopes``.
-- Distinguishes one-off unusual flows, repeated anomalous bursts, gradual legitimate
-  EWMA adaptation, and sudden multi-feature suspicious shifts.
-- Anti-poisoning guard only incorporates verified NORMAL, low-anomaly, in-distribution flows.
+- Strict separation between capture interface name and physical/logical device identity
+  using explicit precedence: ``device_id`` -> validated ``src_mac`` (with LAA/randomization
+  flagging) -> verified non-expired DHCP IP alias -> optional ephemeral IP fallback ->
+  explicitly labeled interface/unknown fallback.
+- Read-only ``assess_flow()`` executes zero uncommitted SQLite writes; write transactions
+  commit atomically with rollback on error.
+- Robust median/MAD-trimmed warm-up initialization prevents initial outlier spikes from
+  poisoning post-warm-up baselines.
+- Combines continuous z-score drift with discrete categorical novelty (protocol, dst_port,
+  and compact-footprint dst_ip) while keeping numeric and categorical signals distinct.
+- Bounded memory & SQLite footprint via O(1) online Welford/EWMA accumulators, bounded
+  categorical vocabularies, and eviction order protecting warmed baselines ahead of
+  transient un-warmed scopes.
 - Strictly local and passive-only: stores zero packet payloads, never transmits telemetry
   externally, and NEVER retrains global supervised classifiers.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import math
 import sqlite3
 import threading
@@ -25,15 +32,53 @@ from typing import Any, Literal, Sequence
 
 import numpy as np
 
+from agent.platform_adapter import is_locally_administered_mac, normalize_mac_address
 from detection.contracts import BaselineAssessment, FlowMetadata
 from detection.schema import CANONICAL_FEATURE_NAMES, CANONICAL_FEATURE_SPECS, Verdict
+
+
+def _ensure_utc(value: Any = None, *, strict: bool = False) -> datetime:
+    """Normalize timestamps (datetime, ISO string, epoch seconds, or None) to UTC-aware datetime."""
+    if value is None:
+        return datetime.now(timezone.utc)
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    if isinstance(value, (int, float)) and math.isfinite(float(value)) and float(value) >= 0.0:
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    if strict:
+        raise ValueError(f"Unsupported timestamp value: {value!r}")
+    return datetime.now(timezone.utc)
+
+
+def _is_usable_ip(ip_text: str | None) -> bool:
+    if not ip_text or not ip_text.strip():
+        return False
+    clean = ip_text.strip()
+    if clean in ("0.0.0.0", "::"):
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
 
 
 def _feature_min_scale(idx: int) -> float:
     """Return a conservative minimum scale per feature to prevent zero-variance z-score explosions."""
     spec = CANONICAL_FEATURE_SPECS[idx]
     if spec.max_value <= 2.0:
-        # Binary flags, flag ratios, and port buckets: avoid flagging a single legitimate flag/protocol change.
+        # Binary flags and port buckets stay stabilized numerically; discrete changes are
+        # handled explicitly by categorical protocol & destination-port novelty checks.
         return 0.5
     if spec.unit == "count":
         return 1.5
@@ -43,7 +88,7 @@ def _feature_min_scale(idx: int) -> float:
 
 
 class LocalBaselineTracker:
-    """Tracks per-environment/host flow behaviour in SQLite and detects local drift safely."""
+    """Tracks per-device network flow behaviour in SQLite and detects local drift safely."""
 
     def __init__(
         self,
@@ -60,6 +105,10 @@ class LocalBaselineTracker:
         anomaly_window_seconds: float = 900.0,
         sudden_shift_min_features: int = 3,
         sudden_shift_z_multiplier: float = 2.5,
+        ephemeral_ip_fallback: bool = False,
+        alias_ttl_seconds: float | None = 86_400.0 * 7.0,
+        max_categories_per_kind: int = 128,
+        enable_categorical_novelty: bool = True,
     ) -> None:
         if min_warmup_flows < 2:
             raise ValueError("min_warmup_flows must be at least 2 for variance estimation.")
@@ -71,6 +120,8 @@ class LocalBaselineTracker:
             raise ValueError("repeated_anomaly_threshold must be >= 2.")
         if anomaly_window_seconds <= 0.0:
             raise ValueError("anomaly_window_seconds must be > 0.")
+        if max_categories_per_kind < 8:
+            raise ValueError("max_categories_per_kind must be >= 8.")
 
         self.db_path = Path(db_path)
         if str(self.db_path) != ":memory:":
@@ -82,12 +133,16 @@ class LocalBaselineTracker:
         self.anomaly_guard_threshold = anomaly_guard_threshold
         self.ood_guard_threshold = ood_guard_threshold
         self.min_drifted_features = min_drifted_features
-        self.max_sample_count = max_sample_count  # Caps effective N so 1/N does not freeze adaptation
+        self.max_sample_count = max_sample_count
         self.max_tracked_scopes = max_tracked_scopes
         self.repeated_anomaly_threshold = repeated_anomaly_threshold
         self.anomaly_window_seconds = anomaly_window_seconds
         self.sudden_shift_min_features = sudden_shift_min_features
         self.sudden_shift_z_multiplier = sudden_shift_z_multiplier
+        self.ephemeral_ip_fallback = ephemeral_ip_fallback
+        self.alias_ttl_seconds = alias_ttl_seconds
+        self.max_categories_per_kind = max_categories_per_kind
+        self.enable_categorical_novelty = enable_categorical_novelty
 
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -95,70 +150,108 @@ class LocalBaselineTracker:
 
     def _init_schema(self) -> None:
         with self._lock:
-            cur = self._conn.cursor()
-            if str(self.db_path) != ":memory:":
-                cur.execute("PRAGMA journal_mode=WAL;")
-            cur.execute("PRAGMA busy_timeout=5000;")
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS baseline_scopes (
-                    host_scope TEXT PRIMARY KEY,
-                    first_seen_utc TEXT NOT NULL,
-                    last_seen_utc TEXT NOT NULL,
-                    observed_flows INTEGER NOT NULL,
-                    warmup_required_flows INTEGER NOT NULL
+            try:
+                cur = self._conn.cursor()
+                if str(self.db_path) != ":memory:":
+                    cur.execute("PRAGMA journal_mode=WAL;")
+                cur.execute("PRAGMA busy_timeout=5000;")
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS baseline_scopes (
+                        host_scope TEXT PRIMARY KEY,
+                        first_seen_utc TEXT NOT NULL,
+                        last_seen_utc TEXT NOT NULL,
+                        observed_flows INTEGER NOT NULL,
+                        warmup_required_flows INTEGER NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS baseline_feature_stats (
-                    host_scope TEXT NOT NULL,
-                    feature_idx INTEGER NOT NULL,
-                    count INTEGER NOT NULL,
-                    mean REAL NOT NULL,
-                    m2 REAL NOT NULL,
-                    min_val REAL NOT NULL,
-                    max_val REAL NOT NULL,
-                    PRIMARY KEY (host_scope, feature_idx)
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS baseline_feature_stats (
+                        host_scope TEXT NOT NULL,
+                        feature_idx INTEGER NOT NULL,
+                        count INTEGER NOT NULL,
+                        mean REAL NOT NULL,
+                        m2 REAL NOT NULL,
+                        min_val REAL NOT NULL,
+                        max_val REAL NOT NULL,
+                        PRIMARY KEY (host_scope, feature_idx)
+                    )
+                    """
                 )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS device_aliases (
-                    alias_key TEXT PRIMARY KEY,
-                    canonical_scope TEXT NOT NULL,
-                    identity_type TEXT NOT NULL,
-                    updated_utc TEXT NOT NULL
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS device_aliases (
+                        alias_key TEXT PRIMARY KEY,
+                        canonical_scope TEXT NOT NULL,
+                        identity_type TEXT NOT NULL,
+                        updated_utc TEXT NOT NULL,
+                        expires_utc TEXT,
+                        ownership_status TEXT NOT NULL DEFAULT 'verified'
+                    )
+                    """
                 )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS device_anomaly_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    host_scope TEXT NOT NULL,
-                    event_utc TEXT NOT NULL,
-                    max_z REAL NOT NULL,
-                    n_drifted INTEGER NOT NULL
+                # Backward-compatible schema upgrade if an older DB lacks new columns
+                cur.execute("PRAGMA table_info(device_aliases)")
+                alias_cols = {str(r[1]) for r in cur.fetchall()}
+                if "expires_utc" not in alias_cols:
+                    cur.execute("ALTER TABLE device_aliases ADD COLUMN expires_utc TEXT")
+                if "ownership_status" not in alias_cols:
+                    cur.execute(
+                        "ALTER TABLE device_aliases ADD COLUMN ownership_status TEXT NOT NULL DEFAULT 'verified'"
+                    )
+
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS device_anomaly_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        host_scope TEXT NOT NULL,
+                        event_utc TEXT NOT NULL,
+                        max_z REAL NOT NULL,
+                        n_drifted INTEGER NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            cur.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_anomaly_scope_time
-                ON device_anomaly_events (host_scope, event_utc)
-                """
-            )
-            self._conn.commit()
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_anomaly_scope_time
+                    ON device_anomaly_events (host_scope, event_utc)
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS device_categorical_stats (
+                        host_scope TEXT NOT NULL,
+                        category_kind TEXT NOT NULL,
+                        category_value TEXT NOT NULL,
+                        count INTEGER NOT NULL,
+                        last_seen_utc TEXT NOT NULL,
+                        PRIMARY KEY (host_scope, category_kind, category_value)
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS device_warmup_samples (
+                        host_scope TEXT NOT NULL,
+                        sample_idx INTEGER NOT NULL,
+                        vector_json TEXT NOT NULL,
+                        PRIMARY KEY (host_scope, sample_idx)
+                    )
+                    """
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def close(self) -> None:
-        """Close the underlying SQLite connection."""
+        """Close the underlying SQLite connection safely."""
         with self._lock:
             self._conn.close()
 
-    def _get_scope_state(
+    def _get_scope_state_locked(
         self, host_scope: str
     ) -> tuple[datetime | None, datetime | None, int, dict[int, tuple[int, float, float, float, float]]]:
         cur = self._conn.cursor()
@@ -169,8 +262,8 @@ class LocalBaselineTracker:
         row = cur.fetchone()
         if row is None:
             return None, None, 0, {}
-        first_seen = datetime.fromisoformat(row[0])
-        last_seen = datetime.fromisoformat(row[1])
+        first_seen = _ensure_utc(row[0])
+        last_seen = _ensure_utc(row[1])
         observed_flows = int(row[2])
 
         cur.execute(
@@ -193,33 +286,64 @@ class LocalBaselineTracker:
         canonical_scope: str,
         identity_type: str = "device_id",
         now_utc: datetime | None = None,
-    ) -> None:
-        """Bind a secondary alias (e.g. 'ip:192.168.1.50' or 'mac:aa:bb:...') to a stable device scope.
+        *,
+        ttl_seconds: float | None = None,
+        allow_reassign: bool = False,
+    ) -> str:
+        """Bind a secondary alias (e.g. ``ip:192.168.1.50``) to a verified device scope.
 
-        Handles DHCP lease changes without losing the device's learned SQLite baseline.
-        Under NAT / shared gateways, multiple physical devices behind one public IP share
-        an IP address; callers should prefer hardware ``device_id`` or ``src_mac`` whenever
-        available rather than ephemeral IP-only scoping.
+        When a non-expired alias already points to a different ``canonical_scope`` and
+        ``allow_reassign=False``, ownership is flagged ``'ambiguous'`` instead of silently
+        merging distinct devices.
         """
         clean_alias = alias_key.strip()
         clean_scope = canonical_scope.strip()
         if not clean_alias or not clean_scope:
             raise ValueError("alias_key and canonical_scope must be non-empty strings.")
-        now_iso = (now_utc or datetime.now(timezone.utc)).isoformat()
+        now = _ensure_utc(now_utc)
+        now_iso = now.isoformat()
+        eff_ttl = self.alias_ttl_seconds if ttl_seconds is None else ttl_seconds
+        exp_iso = (
+            (now + timedelta(seconds=eff_ttl)).isoformat()
+            if eff_ttl is not None and eff_ttl > 0.0
+            else None
+        )
+
         with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO device_aliases (alias_key, canonical_scope, identity_type, updated_utc)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(alias_key) DO UPDATE SET
-                    canonical_scope = excluded.canonical_scope,
-                    identity_type = excluded.identity_type,
-                    updated_utc = excluded.updated_utc
-                """,
-                (clean_alias, clean_scope, identity_type, now_iso),
-            )
-            self._conn.commit()
+            try:
+                cur = self._conn.cursor()
+                cur.execute(
+                    "SELECT canonical_scope, expires_utc, ownership_status FROM device_aliases WHERE alias_key = ?",
+                    (clean_alias,),
+                )
+                existing = cur.fetchone()
+                status = "verified"
+                target_scope = clean_scope
+                if existing is not None:
+                    prev_scope, prev_exp, _ = str(existing[0]), existing[1], str(existing[2])
+                    is_expired = prev_exp is not None and _ensure_utc(prev_exp) < now
+                    if prev_scope != clean_scope and not is_expired and not allow_reassign:
+                        status = "ambiguous"
+                        target_scope = prev_scope
+
+                cur.execute(
+                    """
+                    INSERT INTO device_aliases (alias_key, canonical_scope, identity_type, updated_utc, expires_utc, ownership_status)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(alias_key) DO UPDATE SET
+                        canonical_scope = excluded.canonical_scope,
+                        identity_type = excluded.identity_type,
+                        updated_utc = excluded.updated_utc,
+                        expires_utc = excluded.expires_utc,
+                        ownership_status = excluded.ownership_status
+                    """,
+                    (clean_alias, target_scope, identity_type, now_iso, exp_iso, status),
+                )
+                self._conn.commit()
+                return status
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def rebind_device_ip(
         self,
@@ -228,141 +352,340 @@ class LocalBaselineTracker:
         old_src_ip: str | None = None,
         src_mac: str | None = None,
         now_utc: datetime | None = None,
+        *,
+        ttl_seconds: float | None = None,
+        allow_reassign: bool = True,
     ) -> str:
-        """Rebind a device's ephemeral DHCP IP alias to its stable baseline scope."""
-        now = now_utc or datetime.now(timezone.utc)
-        if old_src_ip and old_src_ip.strip():
-            with self._lock:
+        """Atomically transfer/rebind a DHCP IP lease and optional MAC to a stable device scope."""
+        clean_scope = canonical_scope.strip()
+        if not clean_scope:
+            raise ValueError("canonical_scope must not be empty.")
+        now = _ensure_utc(now_utc)
+        now_iso = now.isoformat()
+        eff_ttl = self.alias_ttl_seconds if ttl_seconds is None else ttl_seconds
+        exp_iso = (
+            (now + timedelta(seconds=eff_ttl)).isoformat()
+            if eff_ttl is not None and eff_ttl > 0.0
+            else None
+        )
+        norm_mac = normalize_mac_address(src_mac) if src_mac else None
+
+        with self._lock:
+            try:
+                cur = self._conn.cursor()
+                if old_src_ip and old_src_ip.strip():
+                    cur.execute(
+                        "DELETE FROM device_aliases WHERE alias_key = ? AND canonical_scope = ?",
+                        (f"ip:{old_src_ip.strip()}", clean_scope),
+                    )
+                if norm_mac is not None:
+                    cur.execute(
+                        """
+                        INSERT INTO device_aliases (alias_key, canonical_scope, identity_type, updated_utc, expires_utc, ownership_status)
+                        VALUES (?, ?, ?, ?, ?, 'verified')
+                        ON CONFLICT(alias_key) DO UPDATE SET
+                            canonical_scope = excluded.canonical_scope,
+                            identity_type = excluded.identity_type,
+                            updated_utc = excluded.updated_utc,
+                            expires_utc = excluded.expires_utc,
+                            ownership_status = 'verified'
+                        """,
+                        (f"mac:{norm_mac}", clean_scope, "mac_address", now_iso, exp_iso),
+                    )
+                if _is_usable_ip(new_src_ip):
+                    ip_key = f"ip:{new_src_ip.strip()}"
+                    cur.execute(
+                        "SELECT canonical_scope, expires_utc FROM device_aliases WHERE alias_key = ?",
+                        (ip_key,),
+                    )
+                    existing = cur.fetchone()
+                    status = "verified"
+                    target_scope = clean_scope
+                    if existing is not None:
+                        prev_scope, prev_exp = str(existing[0]), existing[1]
+                        is_expired = prev_exp is not None and _ensure_utc(prev_exp) < now
+                        if prev_scope != clean_scope and not is_expired and not allow_reassign:
+                            status = "ambiguous"
+                            target_scope = prev_scope
+                    cur.execute(
+                        """
+                        INSERT INTO device_aliases (alias_key, canonical_scope, identity_type, updated_utc, expires_utc, ownership_status)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(alias_key) DO UPDATE SET
+                            canonical_scope = excluded.canonical_scope,
+                            identity_type = excluded.identity_type,
+                            updated_utc = excluded.updated_utc,
+                            expires_utc = excluded.expires_utc,
+                            ownership_status = excluded.ownership_status
+                        """,
+                        (ip_key, target_scope, "dhcp_rebound_alias", now_iso, exp_iso, status),
+                    )
+                self._conn.commit()
+                return clean_scope
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def expire_stale_aliases(self, now_utc: datetime | None = None) -> int:
+        """Delete expired DHCP/device aliases atomically and return removed count."""
+        now_iso = _ensure_utc(now_utc).isoformat()
+        with self._lock:
+            try:
                 cur = self._conn.cursor()
                 cur.execute(
-                    "DELETE FROM device_aliases WHERE alias_key = ? AND canonical_scope = ?",
-                    (f"ip:{old_src_ip.strip()}", canonical_scope.strip()),
+                    "DELETE FROM device_aliases WHERE expires_utc IS NOT NULL AND expires_utc < ?",
+                    (now_iso,),
                 )
+                removed = int(cur.rowcount or 0)
                 self._conn.commit()
-        if src_mac and src_mac.strip():
-            self.register_device_alias(
-                f"mac:{src_mac.strip().lower()}",
-                canonical_scope=canonical_scope,
-                identity_type="mac_address",
-                now_utc=now,
-            )
-        if new_src_ip and new_src_ip.strip() and new_src_ip.strip() != "0.0.0.0":
-            self.register_device_alias(
-                f"ip:{new_src_ip.strip()}",
-                canonical_scope=canonical_scope,
-                identity_type="rebound_dhcp_ip",
-                now_utc=now,
-            )
-        return canonical_scope.strip()
+                return removed
+            except Exception:
+                self._conn.rollback()
+                raise
 
-    def _lookup_alias(self, alias_key: str) -> tuple[str, str] | None:
+    def _lookup_alias_locked(
+        self, alias_key: str, now_iso: str
+    ) -> tuple[str, str, str] | None:
         cur = self._conn.cursor()
         cur.execute(
-            "SELECT canonical_scope, identity_type FROM device_aliases WHERE alias_key = ?",
-            (alias_key,),
+            """
+            SELECT canonical_scope, identity_type, ownership_status
+            FROM device_aliases
+            WHERE alias_key = ?
+              AND (expires_utc IS NULL OR expires_utc >= ?)
+            """,
+            (alias_key, now_iso),
         )
         row = cur.fetchone()
         if row is None:
             return None
-        return str(row[0]), str(row[1])
+        return str(row[0]), str(row[1]), str(row[2])
 
     def resolve_scope_for_metadata(
         self,
         metadata: FlowMetadata | None = None,
         *,
         host_scope: str | None = None,
-        allow_ephemeral_ip_fallback: bool = False,
+        allow_ephemeral_ip_fallback: bool | None = None,
+        now_utc: datetime | None = None,
     ) -> tuple[str, str]:
-        """Resolve a stable local baseline scope and identity_source from FlowMetadata.
+        """Resolve a local baseline scope & explicit identity provenance (read-only).
 
-        Precedence:
-        1. Explicit ``metadata.device_id`` (or registered alias).
-        2. Explicit ``metadata.src_mac`` (or registered MAC alias).
-        3. Explicit non-generic ``host_scope`` (including explicit partition keys).
-        4. Registered ``ip:<src_ip>`` alias (from DHCP/device rebinding).
-        5. Optional ephemeral ``ip:<src_ip>`` fallback when ``allow_ephemeral_ip_fallback=True``.
-        6. Explicit generic interface/default or missing-identity fallback.
+        Precedence (completely decoupled from capture ``interface_name``):
+        1. Explicit configured ``metadata.device_id`` (or verified alias).
+        2. Normalized unicast ``metadata.src_mac`` (or verified MAC alias; LAA flagged).
+        3. Non-expired verified ``ip:<src_ip>`` alias in ``device_aliases`` (ambiguous
+           conflicts never merge into another device's scope).
+        4. Explicit caller-provided ``host_scope`` distinct from ``interface_name``.
+        5. Optional ephemeral ``ip:<src_ip>`` fallback (if enabled).
+        6. Explicit interface fallback (``interface_fallback_unverified``) or ``unknown_identity``.
         """
+        use_ip_fb = (
+            self.ephemeral_ip_fallback
+            if allow_ephemeral_ip_fallback is None
+            else allow_ephemeral_ip_fallback
+        )
+        now_iso = _ensure_utc(now_utc or (metadata.timestamp_utc if metadata else None)).isoformat()
+
         raw_scope = (
             host_scope.strip()
             if host_scope and host_scope.strip()
             else (metadata.host_scope.strip() if metadata and metadata.host_scope else "")
         )
+        iface_name = (
+            metadata.interface_name.strip()
+            if metadata and metadata.interface_name and metadata.interface_name.strip()
+            else ""
+        )
+
         if metadata is not None:
             with self._lock:
                 if metadata.device_id and metadata.device_id.strip():
                     dev_key = f"device:{metadata.device_id.strip()}"
-                    aliased = self._lookup_alias(dev_key)
-                    if aliased is not None:
-                        return aliased
-                    return dev_key, "device_id"
+                    aliased = self._lookup_alias_locked(dev_key, now_iso)
+                    if aliased is not None and aliased[2] == "verified":
+                        return aliased[0], aliased[1]
+                    return dev_key, "configured_device_id"
 
-                if metadata.src_mac and metadata.src_mac.strip():
-                    mac_key = f"mac:{metadata.src_mac.strip().lower()}"
-                    aliased = self._lookup_alias(mac_key)
-                    if aliased is not None:
-                        return aliased
-                    return mac_key, "mac_address"
+                norm_mac = normalize_mac_address(metadata.src_mac) if metadata.src_mac else None
+                if norm_mac is not None:
+                    mac_key = f"mac:{norm_mac}"
+                    aliased = self._lookup_alias_locked(mac_key, now_iso)
+                    if aliased is not None and aliased[2] == "verified":
+                        return aliased[0], aliased[1]
+                    prov = (
+                        "mac_randomized_warning"
+                        if is_locally_administered_mac(norm_mac)
+                        else "mac_derived"
+                    )
+                    return mac_key, prov
 
-                if metadata.src_ip and metadata.src_ip.strip() and metadata.src_ip.strip() != "0.0.0.0":
+                if _is_usable_ip(metadata.src_ip):
                     ip_key = f"ip:{metadata.src_ip.strip()}"
-                    aliased = self._lookup_alias(ip_key)
-                    if aliased is not None and raw_scope in ("", "global", "default"):
-                        return aliased[0], "dhcp_rebound_alias"
+                    aliased = self._lookup_alias_locked(ip_key, now_iso)
+                    if aliased is not None:
+                        canonical, _, ownership = aliased
+                        if ownership == "ambiguous":
+                            if (
+                                raw_scope
+                                and raw_scope not in ("global", "default")
+                                and raw_scope != iface_name
+                            ):
+                                return raw_scope, "explicit_scope"
+                            return f"ambiguous_ip:{metadata.src_ip.strip()}", "ambiguous_alias_conflict"
+                        return canonical, "dhcp_rebound_alias"
 
-        if raw_scope and raw_scope not in ("global", "default"):
+        if raw_scope and raw_scope not in ("global", "default") and raw_scope != iface_name:
             return raw_scope, "explicit_scope"
 
-        if (
-            allow_ephemeral_ip_fallback
-            and metadata is not None
-            and metadata.src_ip
-            and metadata.src_ip.strip()
-            and metadata.src_ip.strip() != "0.0.0.0"
-        ):
-            return f"ip:{metadata.src_ip.strip()}", "src_ip_ephemeral_dhcp_warning"
+        if use_ip_fb and metadata is not None and _is_usable_ip(metadata.src_ip):
+            return f"ip:{metadata.src_ip.strip()}", "ip_fallback"
 
-        if raw_scope:
+        if raw_scope and raw_scope == iface_name and raw_scope not in ("", "global", "default"):
+            return raw_scope, "interface_fallback_unverified"
+        if iface_name and iface_name not in ("", "global", "default"):
+            return iface_name, "interface_fallback_unverified"
+        if raw_scope in ("global", "default"):
             return raw_scope, "missing_identity_fallback"
         return "unidentified_device", "missing_identity_fallback"
 
-    def _evict_if_over_capacity_locked(self) -> None:
-        """Keep SQLite tracked scopes bounded by evicting oldest inactive entries."""
+    def _evict_if_over_capacity_locked(
+        self,
+        protected_scopes: set[str] | None = None,
+    ) -> None:
+        """Keep SQLite tracked scopes bounded, protecting warmed & current-batch scopes first."""
         cur = self._conn.cursor()
         cur.execute("SELECT COUNT(*) FROM baseline_scopes")
         total = int(cur.fetchone()[0])
         excess = total - self.max_tracked_scopes
         if excess <= 0:
             return
-        cur.execute(
-            """
-            SELECT host_scope FROM baseline_scopes
-            ORDER BY last_seen_utc ASC, observed_flows ASC
-            LIMIT ?
-            """,
-            (excess,),
-        )
-        victims = [str(r[0]) for r in cur.fetchall()]
+        protected = sorted(protected_scopes or set())
+        if protected:
+            placeholders = ", ".join("?" for _ in protected)
+            cur.execute(
+                f"""
+                SELECT host_scope FROM baseline_scopes
+                WHERE host_scope NOT IN ({placeholders})
+                ORDER BY
+                    CASE WHEN observed_flows >= warmup_required_flows THEN 1 ELSE 0 END ASC,
+                    observed_flows ASC,
+                    last_seen_utc ASC
+                LIMIT ?
+                """,
+                (*protected, excess),
+            )
+            victims = [str(r[0]) for r in cur.fetchall()]
+        else:
+            victims = []
+
+        if len(victims) < excess:
+            already = set(victims)
+            need = excess - len(victims)
+            if already:
+                excl_list = sorted(already)
+                placeholders = ", ".join("?" for _ in excl_list)
+                cur.execute(
+                    f"""
+                    SELECT host_scope FROM baseline_scopes
+                    WHERE host_scope NOT IN ({placeholders})
+                    ORDER BY
+                        CASE WHEN observed_flows >= warmup_required_flows THEN 1 ELSE 0 END ASC,
+                        observed_flows ASC,
+                        last_seen_utc ASC
+                    LIMIT ?
+                    """,
+                    (*excl_list, need),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT host_scope FROM baseline_scopes
+                    ORDER BY
+                        CASE WHEN observed_flows >= warmup_required_flows THEN 1 ELSE 0 END ASC,
+                        observed_flows ASC,
+                        last_seen_utc ASC
+                    LIMIT ?
+                    """,
+                    (need,),
+                )
+            victims.extend(str(r[0]) for r in cur.fetchall())
         for victim in victims:
             cur.execute("DELETE FROM baseline_feature_stats WHERE host_scope = ?", (victim,))
             cur.execute("DELETE FROM device_anomaly_events WHERE host_scope = ?", (victim,))
+            cur.execute("DELETE FROM device_categorical_stats WHERE host_scope = ?", (victim,))
+            cur.execute("DELETE FROM device_warmup_samples WHERE host_scope = ?", (victim,))
             cur.execute("DELETE FROM device_aliases WHERE canonical_scope = ?", (victim,))
             cur.execute("DELETE FROM baseline_scopes WHERE host_scope = ?", (victim,))
 
-    def _count_and_prune_recent_anomalies_locked(
+    def _count_recent_anomalies_readonly_locked(
         self, host_scope: str, now: datetime
     ) -> int:
         cutoff_iso = (now - timedelta(seconds=self.anomaly_window_seconds)).isoformat()
         cur = self._conn.cursor()
         cur.execute(
-            "DELETE FROM device_anomaly_events WHERE host_scope = ? AND event_utc < ?",
+            "SELECT COUNT(*) FROM device_anomaly_events WHERE host_scope = ? AND event_utc >= ?",
             (host_scope, cutoff_iso),
         )
+        return int(cur.fetchone()[0])
+
+    def _assess_categorical_novelty_locked(
+        self, host_scope: str, metadata: FlowMetadata
+    ) -> list[str]:
+        """Compare flow protocol/dst_port/dst_ip against learned per-device distributions (read-only)."""
+        if not self.enable_categorical_novelty:
+            return []
+
+        cur = self._conn.cursor()
         cur.execute(
-            "SELECT COUNT(*) FROM device_anomaly_events WHERE host_scope = ?",
+            """
+            SELECT category_kind, category_value, count
+            FROM device_categorical_stats
+            WHERE host_scope = ?
+            """,
             (host_scope,),
         )
-        return int(cur.fetchone()[0])
+        rows = cur.fetchall()
+        if not rows:
+            return []
+
+        by_kind: dict[str, dict[str, int]] = {"protocol": {}, "dst_port": {}, "dst_ip": {}}
+        for kind, val, cnt in rows:
+            k_str = str(kind)
+            if k_str in by_kind:
+                by_kind[k_str][str(val)] = int(cnt)
+
+        anomalies: list[str] = []
+        proto_counts = by_kind["protocol"]
+        total_proto = sum(proto_counts.values())
+        if (
+            total_proto >= self.min_warmup_flows
+            and metadata.protocol in ("TCP", "UDP", "ICMP")
+        ):
+            p_cnt = proto_counts.get(metadata.protocol, 0)
+            if p_cnt == 0 or (p_cnt / float(total_proto)) < 0.01:
+                anomalies.append(f"unseen_protocol:{metadata.protocol}")
+
+        port_counts = by_kind["dst_port"]
+        total_ports = sum(port_counts.values())
+        if total_ports >= self.min_warmup_flows and metadata.dst_port > 0:
+            port_key = str(metadata.dst_port)
+            if port_counts.get(port_key, 0) == 0:
+                max_top = max(port_counts.values()) if port_counts else 0
+                top_share = max_top / float(total_ports)
+                if len(port_counts) <= 25 or top_share >= 0.70:
+                    anomalies.append(f"unseen_dst_port:{port_key}")
+
+        ip_counts = by_kind["dst_ip"]
+        total_ips = sum(ip_counts.values())
+        if total_ips >= self.min_warmup_flows and _is_usable_ip(metadata.dst_ip):
+            clean_ip = metadata.dst_ip.strip()
+            # Flag unseen dst_ip only for focused-destination devices (e.g. IoT/fixed servers),
+            # not high-cardinality browsing workstations visiting legitimate new hosts.
+            if ip_counts.get(clean_ip, 0) == 0 and len(ip_counts) <= 20:
+                anomalies.append(f"unseen_dst_ip:{clean_ip}")
+
+        return anomalies
 
     def record_anomaly_observation(
         self,
@@ -371,34 +694,46 @@ class LocalBaselineTracker:
         n_drifted: int,
         now_utc: datetime | None = None,
     ) -> int:
-        """Record an anomalous flow observation in bounded history without altering baseline stats."""
-        now = now_utc or datetime.now(timezone.utc)
+        """Record an anomalous observation and prune expired events in one committed transaction."""
+        now = _ensure_utc(now_utc)
         now_iso = now.isoformat()
+        cutoff_iso = (now - timedelta(seconds=self.anomaly_window_seconds)).isoformat()
         with self._lock:
-            self._count_and_prune_recent_anomalies_locked(host_scope, now)
-            cur = self._conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO device_anomaly_events (host_scope, event_utc, max_z, n_drifted)
-                VALUES (?, ?, ?, ?)
-                """,
-                (host_scope, now_iso, float(max_z), int(n_drifted)),
-            )
-            # Keep at most 50 recent events per scope for O(1) bounded storage
-            cur.execute(
-                """
-                DELETE FROM device_anomaly_events
-                WHERE host_scope = ? AND id NOT IN (
-                    SELECT id FROM device_anomaly_events
-                    WHERE host_scope = ?
-                    ORDER BY id DESC
-                    LIMIT 50
+            try:
+                cur = self._conn.cursor()
+                cur.execute(
+                    "DELETE FROM device_anomaly_events WHERE host_scope = ? AND event_utc < ?",
+                    (host_scope, cutoff_iso),
                 )
-                """,
-                (host_scope, host_scope),
-            )
-            self._conn.commit()
-            return self._count_and_prune_recent_anomalies_locked(host_scope, now)
+                cur.execute(
+                    """
+                    INSERT INTO device_anomaly_events (host_scope, event_utc, max_z, n_drifted)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (host_scope, now_iso, float(max_z), int(n_drifted)),
+                )
+                cur.execute(
+                    """
+                    DELETE FROM device_anomaly_events
+                    WHERE host_scope = ? AND id NOT IN (
+                        SELECT id FROM device_anomaly_events
+                        WHERE host_scope = ?
+                        ORDER BY id DESC
+                        LIMIT 50
+                    )
+                    """,
+                    (host_scope, host_scope),
+                )
+                cur.execute(
+                    "SELECT COUNT(*) FROM device_anomaly_events WHERE host_scope = ? AND event_utc >= ?",
+                    (host_scope, cutoff_iso),
+                )
+                cnt = int(cur.fetchone()[0])
+                self._conn.commit()
+                return cnt
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def list_scopes(self) -> list[dict[str, Any]]:
         """Return bounded metadata summaries for all persisted local baselines."""
@@ -414,8 +749,8 @@ class LocalBaselineTracker:
             rows = cur.fetchall()
         summaries: list[dict[str, Any]] = []
         for row in rows:
-            first_dt = datetime.fromisoformat(row[1])
-            last_dt = datetime.fromisoformat(row[2])
+            first_dt = _ensure_utc(row[1])
+            last_dt = _ensure_utc(row[2])
             summaries.append(
                 {
                     "host_scope": str(row[0]),
@@ -431,7 +766,7 @@ class LocalBaselineTracker:
     def get_scope_summary(self, host_scope: str) -> dict[str, Any] | None:
         """Inspect persisted baseline state, age, and sample count for a single scope."""
         with self._lock:
-            first_seen, last_seen, observed_flows, stats = self._get_scope_state(host_scope)
+            first_seen, last_seen, observed_flows, stats = self._get_scope_state_locked(host_scope)
             if first_seen is None or last_seen is None:
                 return None
             cur = self._conn.cursor()
@@ -459,18 +794,29 @@ class LocalBaselineTracker:
         *,
         identity_source: str = "explicit_scope",
         record_drift_event: bool = True,
+        metadata: FlowMetadata | None = None,
     ) -> BaselineAssessment:
-        """Assess whether a flow deviates from the device baseline without updating normal stats."""
+        """Assess whether a flow deviates from the device baseline.
+
+        Strictly read-only when no anomaly is recorded (zero uncommitted SQLite writes).
+        """
         vec = np.asarray(feature_vector, dtype=np.float64)
         if vec.shape != (len(CANONICAL_FEATURE_NAMES),):
             raise ValueError(
                 f"Expected feature vector of length {len(CANONICAL_FEATURE_NAMES)}, got {vec.shape}."
             )
 
-        now = now_utc or datetime.now(timezone.utc)
+        now = _ensure_utc(now_utc, strict=now_utc is not None)
         with self._lock:
-            first_seen, last_seen, observed_flows, stats = self._get_scope_state(host_scope)
-            recent_anomalies = self._count_and_prune_recent_anomalies_locked(host_scope, now)
+            first_seen, last_seen, observed_flows, stats = self._get_scope_state_locked(host_scope)
+            recent_anomalies = self._count_recent_anomalies_readonly_locked(host_scope, now)
+            cat_anomalies = (
+                self._assess_categorical_novelty_locked(host_scope, metadata)
+                if metadata is not None
+                and observed_flows >= self.min_warmup_flows
+                and len(stats) == len(CANONICAL_FEATURE_NAMES)
+                else []
+            )
 
         elapsed_sec = max(0.0, (now - first_seen).total_seconds()) if first_seen is not None else 0.0
         warmed_up = (
@@ -495,6 +841,7 @@ class LocalBaselineTracker:
                 anomaly_pattern="warming_up",
                 recent_anomaly_count=recent_anomalies,
                 identity_source=identity_source,
+                categorical_anomalies=[],
                 note=(
                     f"Warm-up active ({observed_flows}/{self.min_warmup_flows} flows, "
                     f"{elapsed_sec:.1f}/{self.min_warmup_seconds:.1f}s)."
@@ -515,7 +862,10 @@ class LocalBaselineTracker:
         max_z = max((z for _, z in z_scores), default=0.0)
         z_scores.sort(key=lambda item: item[1], reverse=True)
         drifted_names = [name for name, _ in z_scores[:5]]
-        is_drift = len(z_scores) >= self.min_drifted_features
+
+        has_numeric_drift = len(z_scores) >= self.min_drifted_features
+        has_categorical_drift = bool(cat_anomalies)
+        is_drift = has_numeric_drift or has_categorical_drift
 
         anomaly_pattern: Literal["none", "warming_up", "one_off", "repeated", "sudden_shift"] = "none"
         updated_recent_count = recent_anomalies
@@ -524,7 +874,7 @@ class LocalBaselineTracker:
                 updated_recent_count = self.record_anomaly_observation(
                     host_scope=host_scope,
                     max_z=max_z,
-                    n_drifted=len(z_scores),
+                    n_drifted=len(z_scores) + len(cat_anomalies),
                     now_utc=now,
                 )
             else:
@@ -533,10 +883,9 @@ class LocalBaselineTracker:
             is_sudden = (
                 len(z_scores) >= max(self.sudden_shift_min_features, self.min_drifted_features + 2)
                 or max_z >= self.drift_z_threshold * self.sudden_shift_z_multiplier
+                or (any(c.startswith("unseen_protocol:") for c in cat_anomalies) and len(cat_anomalies) >= 2)
             )
-            if updated_recent_count >= self.repeated_anomaly_threshold and not is_sudden:
-                anomaly_pattern = "repeated"
-            elif is_sudden and updated_recent_count >= self.repeated_anomaly_threshold:
+            if updated_recent_count >= self.repeated_anomaly_threshold:
                 anomaly_pattern = "repeated"
             elif is_sudden:
                 anomaly_pattern = "sudden_shift"
@@ -545,18 +894,22 @@ class LocalBaselineTracker:
 
         if not is_drift:
             note = "Local baseline ready."
-        elif anomaly_pattern == "repeated":
-            note = (
-                f"Repeated behavioural drift on '{host_scope}' "
-                f"({updated_recent_count} events in {int(self.anomaly_window_seconds)}s window)."
-            )
-        elif anomaly_pattern == "sudden_shift":
-            note = (
-                f"Sudden multi-feature behavioural shift on '{host_scope}' "
-                f"(n_drifted={len(z_scores)}, max_z={max_z:.2f})."
-            )
         else:
-            note = f"Isolated one-off behavioural drift outside local profile on '{host_scope}'."
+            parts: list[str] = []
+            if drifted_names:
+                parts.append(f"numeric={drifted_names} (max_z={max_z:.2f})")
+            if cat_anomalies:
+                parts.append(f"categorical={cat_anomalies}")
+            detail = "; ".join(parts)
+            if anomaly_pattern == "repeated":
+                note = (
+                    f"Repeated behavioural drift on '{host_scope}' "
+                    f"({updated_recent_count} events in {int(self.anomaly_window_seconds)}s window): {detail}."
+                )
+            elif anomaly_pattern == "sudden_shift":
+                note = f"Sudden behavioural shift on '{host_scope}': {detail}."
+            else:
+                note = f"Isolated one-off behavioural deviation on '{host_scope}': {detail}."
 
         return BaselineAssessment(
             host_scope=host_scope,
@@ -573,20 +926,96 @@ class LocalBaselineTracker:
             anomaly_pattern=anomaly_pattern,
             recent_anomaly_count=updated_recent_count,
             identity_source=identity_source,
+            categorical_anomalies=cat_anomalies,
             note=note,
         )
 
+    @staticmethod
+    def _compute_robust_stats_from_samples(
+        vectors: list[np.ndarray],
+    ) -> dict[int, tuple[int, float, float, float, float]]:
+        """Recompute outlier-trimmed Welford accumulators across warm-up samples."""
+        mat = np.asarray(vectors, dtype=np.float64)
+        k, n_features = mat.shape
+        stats: dict[int, tuple[int, float, float, float, float]] = {}
+
+        for idx in range(n_features):
+            col = mat[:, idx]
+            if k >= 5:
+                med = float(np.median(col))
+                mad = float(np.median(np.abs(col - med)))
+                q75, q25 = np.percentile(col, [75.0, 25.0])
+                iqr = float(q75 - q25)
+                robust_spread = max(1.4826 * mad, 0.7413 * iqr)
+                # Use conservative 8-sigma robust fence so extreme startup spikes are trimmed
+                # while legitimate heavy-tailed normal variation during warm-up is retained.
+                scale = max(robust_spread, 0.25 * abs(med), _feature_min_scale(idx))
+                inlier_mask = np.abs(col - med) <= 8.0 * scale
+                if int(np.sum(inlier_mask)) < max(3, k // 2):
+                    keep_n = max(3, k // 2)
+                    nearest_idx = np.argsort(np.abs(col - med))[:keep_n]
+                    vals = col[nearest_idx]
+                else:
+                    vals = col[inlier_mask]
+            else:
+                vals = col
+
+            cnt = int(vals.size)
+            mean = float(np.mean(vals))
+            m2 = float(np.sum((vals - mean) ** 2))
+            stats[idx] = (cnt, mean, max(m2, 0.0), float(np.min(vals)), float(np.max(vals)))
+
+        return stats
+
+    def _update_categorical_counts_locked(
+        self,
+        host_scope: str,
+        metadata: FlowMetadata,
+        now_iso: str,
+    ) -> None:
+        cur = self._conn.cursor()
+        pairs: list[tuple[str, str]] = []
+        # Only track real transport protocols; ignore placeholder 'OTHER' (missing DataFrame metadata)
+        if metadata.protocol in ("TCP", "UDP", "ICMP"):
+            pairs.append(("protocol", metadata.protocol))
+        if metadata.dst_port > 0:
+            pairs.append(("dst_port", str(metadata.dst_port)))
+        if _is_usable_ip(metadata.dst_ip):
+            pairs.append(("dst_ip", metadata.dst_ip.strip()))
+
+        for kind, val in pairs:
+            cur.execute(
+                """
+                INSERT INTO device_categorical_stats (host_scope, category_kind, category_value, count, last_seen_utc)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(host_scope, category_kind, category_value) DO UPDATE SET
+                    count = count + 1,
+                    last_seen_utc = excluded.last_seen_utc
+                """,
+                (host_scope, kind, val, now_iso),
+            )
+            # Keep bounded categorical vocabulary per kind per device
+            cur.execute(
+                """
+                DELETE FROM device_categorical_stats
+                WHERE host_scope = ? AND category_kind = ? AND category_value NOT IN (
+                    SELECT category_value FROM device_categorical_stats
+                    WHERE host_scope = ? AND category_kind = ?
+                    ORDER BY count DESC, last_seen_utc DESC
+                    LIMIT ?
+                )
+                """,
+                (host_scope, kind, host_scope, kind, self.max_categories_per_kind),
+            )
+
     def update_batch_if_safe(
         self,
-        updates: Sequence[tuple[np.ndarray, str, Verdict, float, float, Any]],
+        updates: Sequence[tuple[Any, ...]],
     ) -> list[bool]:
-        """Batch update local baseline in a single SQLite transaction.
+        """Batch update local baselines atomically in a single SQLite transaction.
 
-        Accumulates all safe updates per host_scope in memory and flushes once per scope
-        using executemany + a single commit to avoid per-flow write amplification.
-
-        Each tuple contains: (feature_vector, host_scope, verdict, iso_score, ood_dist, now_utc)
-        Returns: list of booleans indicating whether each row updated the baseline.
+        Accepts 6-tuples ``(vec, host_scope, verdict, iso_score, ood_dist, now_utc)`` or
+        7-tuples adding optional ``FlowMetadata`` for categorical protocol/port/IP tracking.
         """
         results: list[bool] = []
         if not updates:
@@ -597,111 +1026,204 @@ class LocalBaselineTracker:
         alpha = 1.0 / float(self.max_sample_count)
 
         with self._lock:
-            # Cache per host_scope: [first_seen_iso, last_seen_iso, observed_flows, stats_dict, is_new_scope]
-            scope_cache: dict[str, list[Any]] = {}
+            try:
+                # Cache per host_scope: [first_seen_iso, last_seen_iso, observed_flows, stats_dict, is_new_scope, warmup_vecs, newly_graduated]
+                scope_cache: dict[str, list[Any]] = {}
+                categorical_events: list[tuple[str, FlowMetadata, str]] = []
 
-            for vec_raw, host_scope, verdict, iso_score, ood_dist, now_time in updates:
-                if (
-                    verdict is not Verdict.NORMAL
-                    or iso_score >= self.anomaly_guard_threshold
-                    or ood_dist >= self.ood_guard_threshold
-                ):
-                    results.append(False)
-                    continue
-
-                vec = np.asarray(vec_raw, dtype=np.float64)
-                now = now_time or datetime.now(timezone.utc)
-                now_iso = now.isoformat() if hasattr(now, "isoformat") else str(now)
-
-                if host_scope not in scope_cache:
-                    first_seen, _, observed_flows, stats = self._get_scope_state(host_scope)
-                    is_new = first_seen is None
-                    first_iso = now_iso if is_new else first_seen.isoformat()
-                    scope_cache[host_scope] = [first_iso, now_iso, observed_flows, dict(stats), is_new]
-
-                entry = scope_cache[host_scope]
-                entry[1] = now_iso
-                entry[2] += 1
-                stats_dict: dict[int, tuple[int, float, float, float, float]] = entry[3]
-
-                for idx in range(n_features):
-                    val = float(vec[idx])
-                    if idx not in stats_dict:
-                        stats_dict[idx] = (1, val, 0.0, val, val)
+                for item in updates:
+                    if len(item) == 6:
+                        vec_raw, host_scope, verdict, iso_score, ood_dist, now_time = item
+                        meta_obj: FlowMetadata | None = None
+                    elif len(item) == 7:
+                        vec_raw, host_scope, verdict, iso_score, ood_dist, now_time, meta_obj = item
                     else:
-                        count, mean, m2, min_val, max_val = stats_dict[idx]
-                        effective_count = min(count, self.max_sample_count)
-                        std = math.sqrt(max(m2 / max(effective_count - 1, 1), 0.0))
-                        scale = max(std, _feature_min_scale(idx))
-                        # Winsorization protection against unverified outliers (active even during warm-up)
-                        val = float(np.clip(val, mean - 5.0 * scale, mean + 5.0 * scale))
+                        raise ValueError(f"Expected 6- or 7-tuple update record, got length {len(item)}.")
 
-                        new_count = count + 1
-                        delta = val - mean
-                        if count < self.max_sample_count:
-                            # Exact online Welford update during initial sample window
-                            new_mean = mean + delta / new_count
-                            delta2 = val - new_mean
-                            new_m2 = max(m2 + delta * delta2, 0.0)
+                    if (
+                        verdict is not Verdict.NORMAL
+                        or iso_score >= self.anomaly_guard_threshold
+                        or ood_dist >= self.ood_guard_threshold
+                    ):
+                        results.append(False)
+                        continue
+
+                    vec = np.asarray(vec_raw, dtype=np.float64)
+                    now = _ensure_utc(now_time)
+                    now_iso = now.isoformat()
+
+                    if host_scope not in scope_cache:
+                        first_seen, _, observed_flows, stats = self._get_scope_state_locked(host_scope)
+                        is_new = first_seen is None
+                        first_iso = now_iso if is_new else first_seen.isoformat()
+                        warmup_vecs: list[np.ndarray] = []
+                        if observed_flows < self.min_warmup_flows:
+                            cur = self._conn.cursor()
+                            cur.execute(
+                                "SELECT vector_json FROM device_warmup_samples WHERE host_scope = ? ORDER BY sample_idx ASC",
+                                (host_scope,),
+                            )
+                            warmup_vecs = [
+                                np.asarray(json.loads(r[0]), dtype=np.float64) for r in cur.fetchall()
+                            ]
+                        scope_cache[host_scope] = [
+                            first_iso,
+                            now_iso,
+                            observed_flows,
+                            dict(stats),
+                            is_new,
+                            warmup_vecs,
+                            False,
+                        ]
+
+                    entry = scope_cache[host_scope]
+                    entry[1] = now_iso
+                    prev_obs = int(entry[2])
+                    new_obs = prev_obs + 1
+                    entry[2] = new_obs
+                    stats_dict: dict[int, tuple[int, float, float, float, float]] = entry[3]
+                    warmup_vecs = entry[5]
+
+                    if new_obs <= self.min_warmup_flows:
+                        warmup_vecs.append(vec.copy())
+                        if new_obs == self.min_warmup_flows:
+                            # Robust median/MAD trimming across warm-up removes flow #1 or final outliers
+                            stats_dict.clear()
+                            stats_dict.update(self._compute_robust_stats_from_samples(warmup_vecs))
+                            entry[6] = True  # Graduated out of warm-up buffer
                         else:
-                            # Smooth EWMA transition once count reaches max_sample_count so
-                            # adaptation never freezes while variance remains properly scaled.
-                            old_var = max(m2 / denom_cap, 0.0)
-                            new_mean = mean + alpha * delta
-                            delta2 = val - new_mean
-                            new_var = max((1.0 - alpha) * old_var + alpha * (delta * delta2), 0.0)
-                            new_m2 = new_var * denom_cap
-
-                        stats_dict[idx] = (
-                            new_count,
-                            new_mean,
-                            new_m2,
-                            min(min_val, val),
-                            max(max_val, val),
-                        )
-
-                results.append(True)
-
-            if scope_cache:
-                cur = self._conn.cursor()
-                for host_scope, (first_iso, last_iso, observed_flows, stats_dict, is_new) in scope_cache.items():
-                    if is_new:
-                        cur.execute(
-                            """
-                            INSERT INTO baseline_scopes (host_scope, first_seen_utc, last_seen_utc, observed_flows, warmup_required_flows)
-                            VALUES (?, ?, ?, ?, ?)
-                            """,
-                            (host_scope, first_iso, last_iso, observed_flows, self.min_warmup_flows),
-                        )
+                            # Tentative Welford stats solely for count/storage while WARMING_UP
+                            for idx in range(n_features):
+                                val = float(vec[idx])
+                                if idx not in stats_dict:
+                                    stats_dict[idx] = (1, val, 0.0, val, val)
+                                else:
+                                    count, mean, m2, min_val, max_val = stats_dict[idx]
+                                    new_count = count + 1
+                                    delta = val - mean
+                                    new_mean = mean + delta / new_count
+                                    delta2 = val - new_mean
+                                    stats_dict[idx] = (
+                                        new_count,
+                                        new_mean,
+                                        max(m2 + delta * delta2, 0.0),
+                                        min(min_val, val),
+                                        max(max_val, val),
+                                    )
                     else:
-                        cur.execute(
+                        for idx in range(n_features):
+                            val = float(vec[idx])
+                            if idx not in stats_dict:
+                                stats_dict[idx] = (1, val, 0.0, val, val)
+                            else:
+                                count, mean, m2, min_val, max_val = stats_dict[idx]
+                                effective_count = min(count, self.max_sample_count)
+                                std = math.sqrt(max(m2 / max(effective_count - 1, 1), 0.0))
+                                scale = max(std, _feature_min_scale(idx))
+                                val = float(np.clip(val, mean - 5.0 * scale, mean + 5.0 * scale))
+
+                                new_count = count + 1
+                                delta = val - mean
+                                if count < self.max_sample_count:
+                                    new_mean = mean + delta / new_count
+                                    delta2 = val - new_mean
+                                    new_m2 = max(m2 + delta * delta2, 0.0)
+                                else:
+                                    old_var = max(m2 / denom_cap, 0.0)
+                                    new_mean = mean + alpha * delta
+                                    delta2 = val - new_mean
+                                    new_var = max((1.0 - alpha) * old_var + alpha * (delta * delta2), 0.0)
+                                    new_m2 = new_var * denom_cap
+
+                                stats_dict[idx] = (
+                                    new_count,
+                                    new_mean,
+                                    new_m2,
+                                    min(min_val, val),
+                                    max(max_val, val),
+                                )
+
+                    if meta_obj is not None and self.enable_categorical_novelty:
+                        categorical_events.append((host_scope, meta_obj, now_iso))
+
+                    results.append(True)
+
+                if scope_cache:
+                    cur = self._conn.cursor()
+                    for host_scope, (
+                        first_iso,
+                        last_iso,
+                        observed_flows,
+                        stats_dict,
+                        is_new,
+                        warmup_vecs,
+                        graduated,
+                    ) in scope_cache.items():
+                        if is_new:
+                            cur.execute(
+                                """
+                                INSERT INTO baseline_scopes (host_scope, first_seen_utc, last_seen_utc, observed_flows, warmup_required_flows)
+                                VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (host_scope, first_iso, last_iso, observed_flows, self.min_warmup_flows),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                UPDATE baseline_scopes
+                                SET last_seen_utc = ?, observed_flows = ?, warmup_required_flows = ?
+                                WHERE host_scope = ?
+                                """,
+                                (last_iso, observed_flows, self.min_warmup_flows, host_scope),
+                            )
+
+                        rows_to_upsert = [
+                            (host_scope, idx, cnt, mean, m2, mn, mx)
+                            for idx, (cnt, mean, m2, mn, mx) in stats_dict.items()
+                        ]
+                        cur.executemany(
                             """
-                            UPDATE baseline_scopes
-                            SET last_seen_utc = ?, observed_flows = ?, warmup_required_flows = ?
-                            WHERE host_scope = ?
+                            INSERT INTO baseline_feature_stats (host_scope, feature_idx, count, mean, m2, min_val, max_val)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(host_scope, feature_idx) DO UPDATE SET
+                                count = excluded.count,
+                                mean = excluded.mean,
+                                m2 = excluded.m2,
+                                min_val = excluded.min_val,
+                                max_val = excluded.max_val
                             """,
-                            (last_iso, observed_flows, self.min_warmup_flows, host_scope),
+                            rows_to_upsert,
                         )
 
-                    rows_to_upsert = [
-                        (host_scope, idx, cnt, mean, m2, mn, mx)
-                        for idx, (cnt, mean, m2, mn, mx) in stats_dict.items()
-                    ]
-                    cur.executemany(
-                        """
-                        INSERT INTO baseline_feature_stats (host_scope, feature_idx, count, mean, m2, min_val, max_val)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(host_scope, feature_idx) DO UPDATE SET
-                            count = excluded.count,
-                            mean = excluded.mean,
-                            m2 = excluded.m2,
-                            min_val = excluded.min_val,
-                            max_val = excluded.max_val
-                        """,
-                        rows_to_upsert,
-                    )
-                self._evict_if_over_capacity_locked()
-                self._conn.commit()
+                        if observed_flows < self.min_warmup_flows and warmup_vecs:
+                            cur.execute(
+                                "DELETE FROM device_warmup_samples WHERE host_scope = ?",
+                                (host_scope,),
+                            )
+                            cur.executemany(
+                                """
+                                INSERT INTO device_warmup_samples (host_scope, sample_idx, vector_json)
+                                VALUES (?, ?, ?)
+                                """,
+                                [
+                                    (host_scope, i, json.dumps(v.tolist()))
+                                    for i, v in enumerate(warmup_vecs[: self.min_warmup_flows])
+                                ],
+                            )
+                        elif graduated or observed_flows >= self.min_warmup_flows:
+                            cur.execute(
+                                "DELETE FROM device_warmup_samples WHERE host_scope = ?",
+                                (host_scope,),
+                            )
+
+                    for host_scope, meta_obj, now_iso in categorical_events:
+                        self._update_categorical_counts_locked(host_scope, meta_obj, now_iso)
+
+                    self._evict_if_over_capacity_locked(protected_scopes=set(scope_cache.keys()))
+                    self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         return results
 
     def update_if_safe(
@@ -712,16 +1234,29 @@ class LocalBaselineTracker:
         isolation_forest_score: float,
         ood_distance: float,
         now_utc: datetime | None = None,
+        *,
+        metadata: FlowMetadata | None = None,
     ) -> bool:
         """Update local baseline ONLY if flow is verified NORMAL and safe from poisoning."""
-        res = self.update_batch_if_safe([(feature_vector, host_scope, verdict, isolation_forest_score, ood_distance, now_utc)])
+        rec = (
+            (feature_vector, host_scope, verdict, isolation_forest_score, ood_distance, now_utc, metadata)
+            if metadata is not None
+            else (feature_vector, host_scope, verdict, isolation_forest_score, ood_distance, now_utc)
+        )
+        res = self.update_batch_if_safe([rec])
         return res[0] if res else False
 
     def reset_scope(self, host_scope: str) -> None:
-        """Clear stored baseline statistics and anomaly history for a given device/host scope."""
+        """Clear stored baseline statistics, warmup buffers, categorical counts, and anomaly history."""
         with self._lock:
-            cur = self._conn.cursor()
-            cur.execute("DELETE FROM baseline_feature_stats WHERE host_scope = ?", (host_scope,))
-            cur.execute("DELETE FROM device_anomaly_events WHERE host_scope = ?", (host_scope,))
-            cur.execute("DELETE FROM baseline_scopes WHERE host_scope = ?", (host_scope,))
-            self._conn.commit()
+            try:
+                cur = self._conn.cursor()
+                cur.execute("DELETE FROM baseline_feature_stats WHERE host_scope = ?", (host_scope,))
+                cur.execute("DELETE FROM device_anomaly_events WHERE host_scope = ?", (host_scope,))
+                cur.execute("DELETE FROM device_categorical_stats WHERE host_scope = ?", (host_scope,))
+                cur.execute("DELETE FROM device_warmup_samples WHERE host_scope = ?", (host_scope,))
+                cur.execute("DELETE FROM baseline_scopes WHERE host_scope = ?", (host_scope,))
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise

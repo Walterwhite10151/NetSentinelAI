@@ -207,7 +207,7 @@ class DetectionEngine:
             )
 
         # Process valid rows
-        baseline_updates_to_commit: list[tuple[np.ndarray, str, Verdict, float, float, Any]] = []
+        baseline_updates_to_commit: list[tuple[Any, ...]] = []
         explain_targets: list[tuple[int, int, Verdict, str | None, float, list[str]]] = []
 
         for valid_slot, idx in enumerate(valid_indices):
@@ -220,6 +220,7 @@ class DetectionEngine:
                     host_scope=resolved_scope,
                     now_utc=meta.timestamp_utc,
                     identity_source=identity_src,
+                    metadata=meta,
                 )
             else:
                 resolved_scope = meta.host_scope
@@ -253,6 +254,7 @@ class DetectionEngine:
                         float(raw_preds.isolation_forest_score[valid_slot]),
                         float(raw_preds.ood_distance[valid_slot]),
                         meta.timestamp_utc,
+                        meta,
                     )
                 )
 

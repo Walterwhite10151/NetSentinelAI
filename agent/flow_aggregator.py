@@ -56,6 +56,9 @@ class FlowAccumulator:
     interface_name: str
     first_ts: float
     last_ts: float
+    src_mac: str | None = None
+    dst_mac: str | None = None
+    device_id: str | None = None
 
     total_fwd_packets: int = 0
     total_bwd_packets: int = 0
@@ -105,6 +108,12 @@ class FlowAccumulator:
             self.pkt_len_max = ip_len
 
         if is_forward:
+            if self.src_mac is None and packet.src_mac is not None:
+                self.src_mac = packet.src_mac
+            if self.dst_mac is None and packet.dst_mac is not None:
+                self.dst_mac = packet.dst_mac
+            if self.device_id is None and packet.device_id is not None:
+                self.device_id = packet.device_id
             if self.last_fwd_ts is not None:
                 self.fwd_iat_stats.update(max(0.0, (ts - self.last_fwd_ts) * 1000.0))
             self.last_fwd_ts = ts if self.last_fwd_ts is None else max(self.last_fwd_ts, ts)
@@ -112,6 +121,11 @@ class FlowAccumulator:
             self.total_fwd_bytes += int(ip_len)
             self.fwd_len_stats.update(ip_len)
         else:
+            # Server replies carry the initiator's L2 MAC as Ether.dst when available
+            if self.src_mac is None and packet.dst_mac is not None:
+                self.src_mac = packet.dst_mac
+            if self.dst_mac is None and packet.src_mac is not None:
+                self.dst_mac = packet.src_mac
             if self.last_bwd_ts is not None:
                 self.bwd_iat_stats.update(max(0.0, (ts - self.last_bwd_ts) * 1000.0))
             self.last_bwd_ts = ts if self.last_bwd_ts is None else max(self.last_bwd_ts, ts)
@@ -173,6 +187,8 @@ class FlowAccumulator:
             fin_count=self.fin_count,
             rst_count=self.rst_count,
             psh_count=self.psh_count,
+            device_id=self.device_id,
+            src_mac=self.src_mac,
             src_unique_dst_ports_window=unique_ports,
         )
 
@@ -198,6 +214,7 @@ class FlowAggregator:
         close_on_tcp_rst: bool = True,
         close_on_single_fin: bool = False,
         window_aggregator: WindowAggregator | None = None,
+        default_device_id: str | None = None,
     ) -> None:
         if idle_timeout_sec <= 0.0 or not math.isfinite(idle_timeout_sec):
             raise ValueError("idle_timeout_sec must be positive and finite.")
@@ -215,6 +232,9 @@ class FlowAggregator:
         self.close_on_tcp_rst = bool(close_on_tcp_rst)
         self.close_on_single_fin = bool(close_on_single_fin)
         self.window_aggregator = window_aggregator or WindowAggregator()
+        self.default_device_id = (
+            default_device_id.strip() if default_device_id and default_device_id.strip() else None
+        )
 
         self._active_flows: OrderedDict[FlowKey, FlowAccumulator] = OrderedDict()
         self._flow_seq: int = 0
@@ -361,6 +381,9 @@ class FlowAggregator:
             interface_name=packet.interface_name or "default",
             first_ts=packet.timestamp,
             last_ts=packet.timestamp,
+            src_mac=packet.src_mac,
+            dst_mac=packet.dst_mac,
+            device_id=packet.device_id or self.default_device_id,
         )
 
     def _finalize_flow(self, acc: FlowAccumulator) -> RawNetworkFlow:

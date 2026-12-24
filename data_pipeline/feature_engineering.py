@@ -313,6 +313,7 @@ class FeatureEngineer:
                     dst_port=flow.dst_port,
                     protocol=flow.protocol,
                     host_scope=scope,
+                    interface_name=flow.interface_name or "default",
                     device_id=flow.device_id,
                     src_mac=flow.src_mac,
                 )

@@ -78,6 +78,28 @@ class DecisionEngine:
     def __init__(self, policy: DecisionPolicy | None = None) -> None:
         self.policy = policy or DecisionPolicy()
 
+    @staticmethod
+    def _append_local_drift_evidence(
+        triggered_gates: list[str],
+        reasons: list[str],
+        baseline_assessment: BaselineAssessment,
+    ) -> None:
+        if "LOCAL_BASELINE_DRIFT" not in triggered_gates:
+            triggered_gates.append("LOCAL_BASELINE_DRIFT")
+        cat_info = (
+            f", categorical={baseline_assessment.categorical_anomalies}"
+            if baseline_assessment.categorical_anomalies
+            else ""
+        )
+        reasons.append(
+            f"Local baseline drift detected on scope '{baseline_assessment.host_scope}' "
+            f"(identity={baseline_assessment.identity_source}, "
+            f"pattern={baseline_assessment.anomaly_pattern}, "
+            f"recent_count={baseline_assessment.recent_anomaly_count}, "
+            f"max_z={baseline_assessment.max_drift_z_score:.2f}, "
+            f"features={baseline_assessment.drifted_features}{cat_info})."
+        )
+
     def evaluate_flow(
         self,
         rf_binary_prob: float,
@@ -201,6 +223,8 @@ class DecisionEngine:
             severity = Severity.MEDIUM
             action = RecommendedAction.ANALYST_REVIEW
             confidence = float(np.clip(1.0 - uncertainty_score, 0.05, 0.60))
+            if is_local_drift:
+                self._append_local_drift_evidence(triggered_gates, reasons, baseline_assessment)
 
         elif is_moderate_ood and not high_agreement_malicious:
             triggered_gates.append("OOD_TRAFFIC_GATE")
@@ -217,9 +241,11 @@ class DecisionEngine:
             if is_iso_anomaly:
                 triggered_gates.append("ISOLATION_FOREST_NOVELTY")
                 reasons.append(f"Isolation Forest novelty score elevated ({iso_score:.3f}).")
+            if is_local_drift:
+                self._append_local_drift_evidence(triggered_gates, reasons, baseline_assessment)
             verdict = Verdict.UNKNOWN_OOD
             attack_category = None
-            severity = Severity.MEDIUM if (is_iso_anomaly or supervised_attack_strong) else Severity.LOW
+            severity = Severity.MEDIUM if (is_iso_anomaly or supervised_attack_strong or is_local_drift) else Severity.LOW
             action = RecommendedAction.ANALYST_REVIEW
             confidence = float(np.clip(1.0 - uncertainty_score, 0.10, 0.65))
 
@@ -256,6 +282,8 @@ class DecisionEngine:
             if is_iso_anomaly:
                 triggered_gates.append("ISOLATION_FOREST_CORROBORATION")
                 reasons.append(f"Isolation Forest anomaly score ({iso_score:.3f}) also elevated.")
+            if is_local_drift:
+                self._append_local_drift_evidence(triggered_gates, reasons, baseline_assessment)
 
             confidence = float(np.clip(min(weighted_bin, 1.0 - 0.5 * uncertainty_score), 0.0, 1.0))
             if weighted_bin >= 0.85 and uncertainty_score <= 0.30:
@@ -285,6 +313,8 @@ class DecisionEngine:
                     f"Borderline attack evidence (weighted_bin={weighted_bin:.3f}, "
                     f"multiclass_attack={multiclass_attack_prob:.3f}) requires analyst review."
                 )
+            if is_local_drift:
+                self._append_local_drift_evidence(triggered_gates, reasons, baseline_assessment)
             verdict = Verdict.UNCERTAIN_REVIEW
             attack_category = top_attack_cls if top_attack_prob >= p.category_min_confidence else None
             severity = Severity.MEDIUM if max(weighted_bin, multiclass_attack_prob) >= p.attack_threshold else Severity.LOW
@@ -308,15 +338,24 @@ class DecisionEngine:
                     "without supervised attack evidence; flagged as unusual behaviour, NOT a confirmed attack."
                 )
             if is_local_drift:
-                triggered_gates.append("LOCAL_BASELINE_DRIFT")
-                reasons.append(
-                    f"Local baseline drift detected on scope '{baseline_assessment.host_scope}' "
-                    f"(max_z={baseline_assessment.max_drift_z_score:.2f}, "
-                    f"features={baseline_assessment.drifted_features})."
-                )
-            severity = Severity.LOW
-            action = RecommendedAction.MONITOR
-            drift_strength = min(1.0, baseline_assessment.max_drift_z_score / (2.0 * p.local_drift_z_threshold))
+                self._append_local_drift_evidence(triggered_gates, reasons, baseline_assessment)
+
+            elevated_drift = is_local_drift and (
+                baseline_assessment.anomaly_pattern in ("repeated", "sudden_shift")
+                or is_iso_anomaly
+            )
+            if elevated_drift:
+                severity = Severity.MEDIUM
+                action = RecommendedAction.ANALYST_REVIEW
+            else:
+                severity = Severity.LOW
+                action = RecommendedAction.MONITOR
+
+            drift_strength = (
+                min(1.0, baseline_assessment.max_drift_z_score / (2.0 * p.local_drift_z_threshold))
+                if baseline_assessment.max_drift_z_score > 0.0
+                else (min(0.80, 0.45 + 0.15 * len(baseline_assessment.categorical_anomalies)) if baseline_assessment.categorical_anomalies else 0.0)
+            )
             confidence = float(np.clip(max(iso_score, drift_strength) * (1.0 - 0.3 * uncertainty_score), 0.20, 0.85))
 
         # Gate 5: Normal Traffic -> NORMAL

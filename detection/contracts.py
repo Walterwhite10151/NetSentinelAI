@@ -95,7 +95,11 @@ class FlowMetadata(BaseModel):
     protocol: str = "OTHER"
     host_scope: str = Field(
         "global",
-        description="Local baseline partition key (e.g., stable device scope, interface, or host scope).",
+        description="Local baseline partition key (e.g., stable device scope, MAC scope, or fallback).",
+    )
+    interface_name: str = Field(
+        "global",
+        description="Capture interface name kept strictly separate from physical device identity.",
     )
     device_id: str | None = Field(
         None,
@@ -242,6 +246,10 @@ class BaselineAssessment(BaseModel):
     anomaly_pattern: Literal["none", "warming_up", "one_off", "repeated", "sudden_shift"] = "none"
     recent_anomaly_count: int = Field(0, ge=0)
     identity_source: str = "explicit_scope"
+    categorical_anomalies: list[str] = Field(
+        default_factory=list,
+        description="Discrete behavioural anomalies (unseen protocol, dst_port, or dst_ip novelty).",
+    )
     note: str = ""
 
 

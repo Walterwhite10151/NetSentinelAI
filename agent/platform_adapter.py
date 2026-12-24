@@ -12,6 +12,7 @@ import ipaddress
 import logging
 import math
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -60,9 +61,37 @@ class InterfaceInfo:
     mac_address: str | None = None
 
 
+_MAC_HEX_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def normalize_mac_address(raw_mac: Any) -> str | None:
+    """Normalize valid unicast IEEE 802 MAC address strings to ``aa:bb:cc:dd:ee:ff``."""
+    if raw_mac is None:
+        return None
+    cleaned = str(raw_mac).strip().lower().replace(":", "").replace("-", "").replace(".", "")
+    if not _MAC_HEX_RE.match(cleaned):
+        return None
+    if cleaned in ("000000000000", "ffffffffffff"):
+        return None
+    first_octet = int(cleaned[:2], 16)
+    # Reject multicast/group L2 destination/source frames as device identifiers
+    if first_octet & 0x01:
+        return None
+    return ":".join(cleaned[i : i + 2] for i in range(0, 12, 2))
+
+
+def is_locally_administered_mac(mac: str | None) -> bool:
+    """Return True if a MAC carries the IEEE 802 LAA bit (often randomized OS MACs)."""
+    norm = normalize_mac_address(mac)
+    if norm is None:
+        return False
+    first_octet = int(norm[:2], 16)
+    return bool(first_octet & 0x02)
+
+
 @dataclass(frozen=True)
 class ParsedPacket:
-    """Normalized L3/L4 packet metadata (strictly passive: never stores L4 payload).
+    """Normalized L2/L3/L4 packet metadata (strictly passive: never stores L4 payload).
 
     Attributes:
         timestamp: Packet arrival timestamp in epoch seconds.
@@ -79,6 +108,9 @@ class ParsedPacket:
         rst: TCP RST flag.
         psh: TCP PSH flag.
         interface_name: Capture interface name.
+        src_mac: Optional normalized source MAC from L2 Ethernet frame (interface identity only).
+        dst_mac: Optional normalized destination MAC from L2 Ethernet frame.
+        device_id: Optional configured stable endpoint identifier.
     """
 
     timestamp: float
@@ -94,6 +126,9 @@ class ParsedPacket:
     rst: bool = False
     psh: bool = False
     interface_name: str = "default"
+    src_mac: str | None = None
+    dst_mac: str | None = None
+    device_id: str | None = None
 
 
 PacketCallback = Callable[[ParsedPacket], None]
@@ -157,6 +192,10 @@ def validate_parsed_packet(packet: ParsedPacket) -> tuple[bool, str | None]:
         return False, f"Unsupported protocol label: {packet.protocol!r}"
     if packet.ip_len < 0:
         return False, "Negative IP packet length."
+    if packet.src_mac is not None and normalize_mac_address(packet.src_mac) is None:
+        return False, f"Malformed or invalid unicast src_mac: {packet.src_mac!r}"
+    if packet.dst_mac is not None and normalize_mac_address(packet.dst_mac) is None:
+        return False, f"Malformed or invalid unicast dst_mac: {packet.dst_mac!r}"
     return True, None
 
 
@@ -183,10 +222,31 @@ def _extract_tcp_flags(tcp_layer: Any) -> tuple[bool, bool, bool, bool, bool]:
         )
 
 
-def parse_scapy_packet(packet: Any, interface_name: str = "default") -> ParsedPacket | None:
+def _extract_l2_macs(packet: Any) -> tuple[str | None, str | None]:
+    """Passively extract normalized source and destination MAC addresses if an L2 Ethernet header exists."""
+    for layer_name in ("Ether", "Dot3"):
+        try:
+            has_l2 = hasattr(packet, "haslayer") and packet.haslayer(layer_name)
+        except Exception:
+            has_l2 = False
+        if has_l2:
+            l2 = packet.getlayer(layer_name)
+            return (
+                normalize_mac_address(getattr(l2, "src", None)),
+                normalize_mac_address(getattr(l2, "dst", None)),
+            )
+    return None, None
+
+
+def parse_scapy_packet(
+    packet: Any,
+    interface_name: str = "default",
+    device_id: str | None = None,
+) -> ParsedPacket | None:
     """Parse a Scapy packet into a passive ParsedPacket without copying payload bytes.
 
-    Returns ``None`` for non-IP frames (e.g., ARP, STP) or truncated/malformed packets.
+    Extracts L2 source/destination MAC addresses passively when an Ethernet/802.3 header
+    is present, and degrades safely to ``src_mac=None`` for pure L3 packets.
     IP byte length strictly measures IP-layer total length (L3 + L4 + payload),
     excluding L2 Ethernet framing and clamped to [0, 65535] to handle TSO/GSO frames.
     """
@@ -198,6 +258,8 @@ def parse_scapy_packet(packet: Any, interface_name: str = "default") -> ParsedPa
         timestamp = float(raw_ts) if raw_ts is not None else time.time()
         if not math.isfinite(timestamp) or timestamp < 0.0:
             timestamp = time.time()
+
+        src_mac, dst_mac = _extract_l2_macs(packet)
 
         ip_layer = None
         is_ipv6 = False
@@ -290,6 +352,9 @@ def parse_scapy_packet(packet: Any, interface_name: str = "default") -> ParsedPa
             rst=rst,
             psh=psh,
             interface_name=interface_name or "default",
+            src_mac=src_mac,
+            dst_mac=dst_mac,
+            device_id=device_id.strip() if device_id and device_id.strip() else None,
         )
         ok, _ = validate_parsed_packet(parsed)
         return parsed if ok else None

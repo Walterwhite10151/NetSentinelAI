@@ -94,6 +94,7 @@ class DatasetPreparationConfig:
     test_ratio: float = 0.15
     embargo_rows: int = 5
     embargo_seconds: float = 0.0
+    strict_embargo: bool = False
     random_seed: int = 42
     scaling_strategy: Literal["none", "standard", "robust", "minmax"] = "none"
     unsupported_window_policy: Literal["mark_unsupported", "reject", "impute_constant_1"] = "mark_unsupported"
@@ -276,6 +277,7 @@ def _split_within_file_class_chronological(
     embargo_idx: list[int] = []
     warnings: list[str] = []
     per_stratum: list[dict[str, Any]] = []
+    affected_strata: list[dict[str, Any]] = []
 
     strata: dict[tuple[str, str], list[int]] = defaultdict(list)
     for idx in range(len(labels)):
@@ -293,84 +295,122 @@ def _split_within_file_class_chronological(
             ),
         )
         m = len(ordered)
+        req_emb_total = 2 * cfg.embargo_rows
         if m == 1:
+            if cfg.strict_embargo and cfg.embargo_rows > 0:
+                raise ValueError(
+                    f"Stratum ({src_file}, {cls_name}) has 1 row; cannot satisfy strict embargo_rows={cfg.embargo_rows}."
+                )
             train_idx.extend(ordered)
-            warnings.append(
-                f"Stratum ({src_file}, {cls_name}) has only 1 unique row; assigned to train only (absent from val/test)."
+            msg = (
+                f"Stratum ({src_file}, {cls_name}) has only 1 unique row; assigned to train only "
+                f"(requested_embargo_rows={cfg.embargo_rows}, applied_embargo_rows=0)."
             )
-            per_stratum.append({"source_file": src_file, "class": cls_name, "total": 1, "train": 1, "val": 0, "test": 0, "embargo": 0})
+            warnings.append(msg)
+            stat = {"source_file": src_file, "class": cls_name, "total": 1, "train": 1, "val": 0, "test": 0, "requested_embargo_rows": req_emb_total, "applied_embargo": 0}
+            per_stratum.append(stat)
+            if cfg.embargo_rows > 0:
+                affected_strata.append(stat)
             continue
         if m == 2:
-            # No embargo possible with 2 rows; assign chronologically to train and val
+            if cfg.strict_embargo and cfg.embargo_rows > 0:
+                raise ValueError(
+                    f"Stratum ({src_file}, {cls_name}) has 2 rows; cannot satisfy strict embargo_rows={cfg.embargo_rows}."
+                )
             train_idx.append(ordered[0])
             val_idx.append(ordered[1])
-            warnings.append(
-                f"Stratum ({src_file}, {cls_name}) has only 2 unique rows; assigned to train & val (absent from test)."
+            msg = (
+                f"Stratum ({src_file}, {cls_name}) has only 2 unique rows; assigned to train & val "
+                f"(requested_embargo_rows={cfg.embargo_rows}, applied_embargo_rows=0)."
             )
-            per_stratum.append({"source_file": src_file, "class": cls_name, "total": 2, "train": 1, "val": 1, "test": 0, "embargo": 0})
+            warnings.append(msg)
+            stat = {"source_file": src_file, "class": cls_name, "total": 2, "train": 1, "val": 1, "test": 0, "requested_embargo_rows": req_emb_total, "applied_embargo": 0}
+            per_stratum.append(stat)
+            if cfg.embargo_rows > 0:
+                affected_strata.append(stat)
             continue
 
-        # Target raw cut points before applying embargo
-        n_train = max(1, int(round(m * cfg.train_ratio)))
-        n_val = max(1, int(round(m * cfg.val_ratio)))
-        n_test = m - n_train - n_val
-        if n_test < 1:
-            n_test = 1
+        # Carve boundary row embargoes explicitly first so embargoes are never silently skipped
+        max_possible_emb = max(0, m - 3)
+        if req_emb_total > max_possible_emb:
+            if cfg.strict_embargo:
+                raise ValueError(
+                    f"Stratum ({src_file}, {cls_name}) has {m} rows (< 3 + 2*{cfg.embargo_rows}); "
+                    "cannot enforce strict_embargo."
+                )
+            emb1_target = max_possible_emb - (max_possible_emb // 2)
+            emb2_target = max_possible_emb // 2
+            warnings.append(
+                f"Stratum ({src_file}, {cls_name}) has {m} rows, insufficient for full 2*{cfg.embargo_rows} "
+                f"embargo; applied partial boundary embargo ({emb1_target} train|val, {emb2_target} val|test)."
+            )
+        else:
+            emb1_target = cfg.embargo_rows
+            emb2_target = cfg.embargo_rows
+
+        remaining_for_splits = m - (emb1_target + emb2_target)
+        n_train = max(1, int(round(remaining_for_splits * cfg.train_ratio)))
+        n_val = max(1, int(round(remaining_for_splits * cfg.val_ratio)))
+        n_test = remaining_for_splits - n_train - n_val
+        while n_test < 1:
             if n_train > 1:
                 n_train -= 1
-            else:
-                n_val = max(1, n_val - 1)
+            elif n_val > 1:
+                n_val -= 1
+            n_test = remaining_for_splits - n_train - n_val
 
-        tr_slice = ordered[:n_train]
-        va_candidate = ordered[n_train : n_train + n_val]
-        te_candidate = ordered[n_train + n_val :]
+        p1 = n_train
+        p2 = p1 + emb1_target
+        p3 = p2 + n_val
+        p4 = p3 + emb2_target
 
-        # Apply row + time embargo between train -> val and val -> test without emptying splits on medium strata
-        emb1: list[int] = []
+        tr_slice = ordered[:p1]
+        emb1 = ordered[p1:p2]
+        va_candidate = ordered[p2:p3]
+        emb2 = ordered[p3:p4]
+        te_candidate = ordered[p4:]
+
+        # Apply optional time-based embargo without silently emptying val/test
         va_kept: list[int] = []
         tr_end_ts = timestamps_sec[tr_slice[-1]]
-        for pos, idx in enumerate(va_candidate):
-            row_gap_drop = pos < cfg.embargo_rows and len(va_candidate) > cfg.embargo_rows
+        for idx in va_candidate:
             time_gap_drop = (
                 cfg.embargo_seconds > 0.0
                 and np.isfinite(tr_end_ts)
                 and np.isfinite(timestamps_sec[idx])
                 and (timestamps_sec[idx] - tr_end_ts) < cfg.embargo_seconds
             )
-            if row_gap_drop or time_gap_drop:
+            if time_gap_drop:
                 emb1.append(idx)
             else:
                 va_kept.append(idx)
 
         if not va_kept and va_candidate:
-            # Ensure chronological order is preserved; warn if stratum was too small for full embargo
             va_kept.append(va_candidate[-1])
-            emb1 = va_candidate[:-1]
+            emb1 = ordered[p1:p2] + va_candidate[:-1]
             warnings.append(
-                f"Stratum ({src_file}, {cls_name}) retained last val sample because embargo exhausted val slice."
+                f"Stratum ({src_file}, {cls_name}) retained last val sample because time embargo exhausted val slice."
             )
 
-        emb2: list[int] = []
         te_kept: list[int] = []
         va_end_ts = timestamps_sec[va_kept[-1]] if va_kept else tr_end_ts
-        for pos, idx in enumerate(te_candidate):
-            row_gap_drop = pos < cfg.embargo_rows and len(te_candidate) > cfg.embargo_rows
+        for idx in te_candidate:
             time_gap_drop = (
                 cfg.embargo_seconds > 0.0
                 and np.isfinite(va_end_ts)
                 and np.isfinite(timestamps_sec[idx])
                 and (timestamps_sec[idx] - va_end_ts) < cfg.embargo_seconds
             )
-            if row_gap_drop or time_gap_drop:
+            if time_gap_drop:
                 emb2.append(idx)
             else:
                 te_kept.append(idx)
 
         if not te_kept and te_candidate:
             te_kept.append(te_candidate[-1])
-            emb2 = te_candidate[:-1]
+            emb2 = ordered[p3:p4] + te_candidate[:-1]
             warnings.append(
-                f"Stratum ({src_file}, {cls_name}) retained last test sample because embargo exhausted test slice."
+                f"Stratum ({src_file}, {cls_name}) retained last test sample because time embargo exhausted test slice."
             )
 
         train_idx.extend(tr_slice)
@@ -378,17 +418,20 @@ def _split_within_file_class_chronological(
         test_idx.extend(te_kept)
         embargo_idx.extend(emb1)
         embargo_idx.extend(emb2)
-        per_stratum.append(
-            {
-                "source_file": src_file,
-                "class": cls_name,
-                "total": m,
-                "train": len(tr_slice),
-                "val": len(va_kept),
-                "test": len(te_kept),
-                "embargo": len(emb1) + len(emb2),
-            }
-        )
+        applied_total = len(emb1) + len(emb2)
+        stat = {
+            "source_file": src_file,
+            "class": cls_name,
+            "total": m,
+            "train": len(tr_slice),
+            "val": len(va_kept),
+            "test": len(te_kept),
+            "requested_embargo_rows": req_emb_total,
+            "applied_embargo": applied_total,
+        }
+        per_stratum.append(stat)
+        if applied_total < req_emb_total:
+            affected_strata.append(stat)
 
     tr_arr = np.asarray(sorted(train_idx), dtype=np.int64)
     va_arr = np.asarray(sorted(val_idx), dtype=np.int64)
@@ -397,8 +440,11 @@ def _split_within_file_class_chronological(
 
     split_meta = {
         "strategy": cfg.split_strategy,
-        "embargo_rows": cfg.embargo_rows,
-        "embargo_seconds": cfg.embargo_seconds,
+        "requested_embargo_rows_per_boundary": cfg.embargo_rows,
+        "requested_embargo_seconds": cfg.embargo_seconds,
+        "applied_embargo_rows": int(len(emb_arr)),
+        "strict_embargo": cfg.strict_embargo,
+        "affected_strata": affected_strata,
         "per_stratum_counts": per_stratum,
     }
     return tr_arr, va_arr, te_arr, emb_arr, split_meta, warnings
@@ -518,14 +564,14 @@ class ReproducibleDatasetPreparer:
             else np.full(len(df_feat), np.nan, dtype=np.float64)
         )
 
-        # Validate stateless per-row structural validity (NaN, Inf, physical bounds) BEFORE deduplication
-        prep_cfg = PreprocessingConfig(
+        # Validate stateless per-row structural validity ONLY (NEVER fit scaling before split!)
+        stateless_cfg = PreprocessingConfig(
             missing_policy="reject",
             inf_policy="reject",
             bound_violation_policy="reject",
-            scaling_strategy=cfg.scaling_strategy,
+            scaling_strategy="none",
         )
-        stateless_cleaner = FlowPreprocessor(config=prep_cfg, feature_config=fe_cfg)
+        stateless_cleaner = FlowPreprocessor(config=stateless_cfg, feature_config=fe_cfg)
         stateless_cleaner.fit(X_all)
         X_clean_all, clean_kept_mask, clean_report = stateless_cleaner.transform_matrix(X_all)
         invalid_feature_rows_removed = int(np.sum(~clean_kept_mask))
@@ -588,7 +634,17 @@ class ReproducibleDatasetPreparer:
         )
         warnings.extend(split_warnings)
 
-        # 7. Fit FlowPreprocessor STRICTLY on train split, then transform val/test/unknown
+        # 7. Fit FlowPreprocessor (including any scaling) STRICTLY on train split only
+        if len(tr_idx) == 0 or len(va_idx) == 0 or len(te_idx) == 0:
+            raise ValueError(
+                f"Prepared split resulted in empty partition (train={len(tr_idx)}, val={len(va_idx)}, test={len(te_idx)})."
+            )
+        prep_cfg = PreprocessingConfig(
+            missing_policy="reject",
+            inf_policy="reject",
+            bound_violation_policy="reject",
+            scaling_strategy=cfg.scaling_strategy,
+        )
         train_preprocessor = FlowPreprocessor(config=prep_cfg, feature_config=fe_cfg)
         train_preprocessor.fit(X_dedup[tr_idx])
         X_train, tr_kept, tr_prep_report = train_preprocessor.transform_matrix(X_dedup[tr_idx])
@@ -748,6 +804,9 @@ class ReproducibleDatasetPreparer:
             "embargo_configuration": {
                 "embargo_rows": cfg.embargo_rows,
                 "embargo_seconds": cfg.embargo_seconds,
+                "strict_embargo": cfg.strict_embargo,
+                "applied_embargo_rows": int(len(emb_idx)),
+                "affected_strata_count": len(split_meta["affected_strata"]),
             },
             "byte_semantics": spec.byte_semantics,
             "feature_compatibility": feature_compatibility,
