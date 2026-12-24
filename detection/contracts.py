@@ -73,7 +73,19 @@ class RawNetworkFlow(BaseModel):
     )
     src_mac: str | None = Field(
         None,
-        description="Optional source MAC address fallback identifier when device_id is absent.",
+        description="Raw observed source L2 MAC address from first-seen direction (NOT guaranteed initiator).",
+    )
+    dst_mac: str | None = Field(
+        None,
+        description="Raw observed destination L2 MAC address kept separate from src_mac.",
+    )
+    verified_mac: str | None = Field(
+        None,
+        description="Verified endpoint device MAC only when protocol/config/direction evidence proves initiator.",
+    )
+    identity_status: str = Field(
+        "unspecified",
+        description="Explicit endpoint identity provenance (e.g. 'configured', 'verified_syn', 'unverified_midstream').",
     )
     src_unique_dst_ports_window: int = Field(1, ge=1, le=65535)
 
@@ -107,7 +119,19 @@ class FlowMetadata(BaseModel):
     )
     src_mac: str | None = Field(
         None,
-        description="Optional source MAC address for DHCP-resilient local device scoping.",
+        description="Raw observed source L2 MAC address.",
+    )
+    dst_mac: str | None = Field(
+        None,
+        description="Raw observed destination L2 MAC address.",
+    )
+    verified_mac: str | None = Field(
+        None,
+        description="Endpoint device MAC backed by verified direction/configuration evidence.",
+    )
+    identity_status: str = Field(
+        "unspecified",
+        description="Endpoint identity confidence/source from upstream collector or caller.",
     )
 
 

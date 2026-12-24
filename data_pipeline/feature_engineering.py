@@ -295,10 +295,21 @@ class FeatureEngineer:
             feat_dict = raw_flow_to_canonical_dict(flow, config=self.config)
             for j, name in enumerate(CANONICAL_FEATURE_NAMES):
                 matrix[i, j] = feat_dict[name]
+            is_unverified_flow = flow.identity_status in (
+                "unverified_midstream",
+                "unverified_stateless",
+                "verified_syn_no_mac",
+                "verified_synack_no_mac",
+            )
+            trusted_mac = (
+                flow.verified_mac
+                if flow.verified_mac is not None
+                else (flow.src_mac if flow.identity_status == "unspecified" and flow.src_mac else None)
+            )
             if flow.device_id and flow.device_id.strip():
                 scope = f"device:{flow.device_id.strip()}"
-            elif flow.src_mac and flow.src_mac.strip():
-                scope = f"mac:{flow.src_mac.strip().lower()}"
+            elif not is_unverified_flow and trusted_mac and trusted_mac.strip():
+                scope = f"mac:{trusted_mac.strip().lower()}"
             elif flow.interface_name and flow.interface_name.strip():
                 scope = flow.interface_name.strip()
             else:
@@ -316,6 +327,9 @@ class FeatureEngineer:
                     interface_name=flow.interface_name or "default",
                     device_id=flow.device_id,
                     src_mac=flow.src_mac,
+                    dst_mac=flow.dst_mac,
+                    verified_mac=trusted_mac if not is_unverified_flow else None,
+                    identity_status=flow.identity_status,
                 )
             )
 

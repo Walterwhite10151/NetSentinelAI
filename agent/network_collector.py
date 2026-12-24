@@ -45,6 +45,7 @@ class CollectorConfig:
     flush_on_stop: bool = True
     expiration_poll_interval_sec: float = 0.25
     device_id: str | None = None
+    local_macs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.packet_queue_size < 1:
@@ -121,6 +122,7 @@ class NetworkCollector:
             close_on_single_fin=self.config.close_on_single_fin,
             window_aggregator=self._window_aggregator,
             default_device_id=self.config.device_id,
+            local_macs=set(self.config.local_macs),
         )
 
         self._packet_queue: queue.Queue[ParsedPacket] = queue.Queue(maxsize=self.config.packet_queue_size)

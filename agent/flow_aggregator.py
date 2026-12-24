@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import math
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -42,6 +43,22 @@ class OnlineStats:
         return math.sqrt(max(0.0, self.m2 / self.count))
 
 
+def _is_private_or_local_ip(ip_text: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_text)
+        return bool(addr.is_private or addr.is_link_local)
+    except ValueError:
+        return False
+
+
+def _is_global_ip(ip_text: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_text)
+        return bool(addr.is_global)
+    except ValueError:
+        return False
+
+
 @dataclass
 class FlowAccumulator:
     """Stateful O(1)-memory bidirectional flow accumulator."""
@@ -59,6 +76,10 @@ class FlowAccumulator:
     src_mac: str | None = None
     dst_mac: str | None = None
     device_id: str | None = None
+    verified_mac: str | None = None
+    identity_status: str = "unverified_stateless"
+    _saw_syn: bool = False
+    _saw_synack: bool = False
 
     total_fwd_packets: int = 0
     total_bwd_packets: int = 0
@@ -121,11 +142,13 @@ class FlowAccumulator:
             self.total_fwd_bytes += int(ip_len)
             self.fwd_len_stats.update(ip_len)
         else:
-            # Server replies carry the initiator's L2 MAC as Ether.dst when available
+            # Fill missing L2 endpoint observations consistently without mutating initiator proof
             if self.src_mac is None and packet.dst_mac is not None:
                 self.src_mac = packet.dst_mac
             if self.dst_mac is None and packet.src_mac is not None:
                 self.dst_mac = packet.src_mac
+            if self.device_id is None and packet.device_id is not None:
+                self.device_id = packet.device_id
             if self.last_bwd_ts is not None:
                 self.bwd_iat_stats.update(max(0.0, (ts - self.last_bwd_ts) * 1000.0))
             self.last_bwd_ts = ts if self.last_bwd_ts is None else max(self.last_bwd_ts, ts)
@@ -134,6 +157,46 @@ class FlowAccumulator:
             self.bwd_len_stats.update(ip_len)
 
         if self.protocol == "TCP":
+            if packet.syn and not packet.ack:
+                # Pure SYN packet explicitly identifies TCP client initiator regardless of packet arrival order
+                self._saw_syn = True
+                if self.device_id is None:
+                    if packet.src_mac is not None:
+                        self.verified_mac = packet.src_mac
+                        self.identity_status = "verified_syn" if is_forward else "verified_syn_reversed"
+                    elif packet.src_mac is None and self.verified_mac is None:
+                        self.identity_status = "verified_syn_no_mac"
+            elif packet.syn and packet.ack and not self._saw_syn:
+                # Pure SYN+ACK proves sender is server responder; client endpoint is destination
+                self._saw_synack = True
+                if self.device_id is None:
+                    client_mac = packet.dst_mac if is_forward else packet.src_mac
+                    if client_mac is not None:
+                        self.verified_mac = client_mac
+                        self.identity_status = (
+                            "verified_synack_reversed" if is_forward else "verified_synack_client"
+                        )
+                    else:
+                        self.identity_status = "verified_synack_no_mac"
+            elif (
+                not self._saw_syn
+                and not self._saw_synack
+                and self.device_id is None
+                and self.identity_status not in ("verified_local_outbound", "verified_local_inbound")
+            ):
+                self.verified_mac = None
+                self.identity_status = "unverified_midstream"
+            elif (
+                self._saw_synack
+                and not self._saw_syn
+                and self.device_id is None
+                and self.verified_mac is None
+                and not is_forward
+                and packet.src_mac is not None
+            ):
+                self.verified_mac = packet.src_mac
+                self.identity_status = "verified_synack_client"
+
             if packet.syn:
                 self.syn_count += 1
             if packet.ack:
@@ -189,6 +252,9 @@ class FlowAccumulator:
             psh_count=self.psh_count,
             device_id=self.device_id,
             src_mac=self.src_mac,
+            dst_mac=self.dst_mac,
+            verified_mac=self.verified_mac,
+            identity_status=("configured" if self.device_id else self.identity_status),
             src_unique_dst_ports_window=unique_ports,
         )
 
@@ -215,6 +281,7 @@ class FlowAggregator:
         close_on_single_fin: bool = False,
         window_aggregator: WindowAggregator | None = None,
         default_device_id: str | None = None,
+        local_macs: set[str] | frozenset[str] | None = None,
     ) -> None:
         if idle_timeout_sec <= 0.0 or not math.isfinite(idle_timeout_sec):
             raise ValueError("idle_timeout_sec must be positive and finite.")
@@ -234,6 +301,9 @@ class FlowAggregator:
         self.window_aggregator = window_aggregator or WindowAggregator()
         self.default_device_id = (
             default_device_id.strip() if default_device_id and default_device_id.strip() else None
+        )
+        self.local_macs: frozenset[str] = frozenset(
+            m.strip().lower() for m in (local_macs or ()) if m and m.strip()
         )
 
         self._active_flows: OrderedDict[FlowKey, FlowAccumulator] = OrderedDict()
@@ -370,6 +440,48 @@ class FlowAggregator:
             )
         ).hexdigest()[:12]
         flow_id = f"flow-{digest}-{self._flow_seq}"
+
+        dev_id = packet.device_id or self.default_device_id
+        verified_mac: str | None = None
+        if dev_id is not None:
+            identity_status = "configured"
+            verified_mac = packet.src_mac
+        elif self.local_macs and (packet.src_mac in self.local_macs) ^ (packet.dst_mac in self.local_macs):
+            if packet.src_mac in self.local_macs:
+                verified_mac = packet.src_mac
+                identity_status = "verified_local_outbound"
+            else:
+                verified_mac = packet.dst_mac
+                identity_status = "verified_local_inbound"
+        elif packet.protocol == "UDP":
+            # Distinguish outbound client -> external DNS/service from inbound server reply;
+            # symmetric or peer-to-peer UDP stays unverified_stateless without local_macs.
+            if (
+                _is_private_or_local_ip(packet.src_ip)
+                and _is_global_ip(packet.dst_ip)
+                and packet.src_port >= 1024
+                and packet.dst_port <= 1023
+                and packet.src_mac is not None
+            ):
+                verified_mac = packet.src_mac
+                identity_status = "verified_udp_client"
+            elif (
+                _is_global_ip(packet.src_ip)
+                and _is_private_or_local_ip(packet.dst_ip)
+                and packet.src_port <= 1023
+                and packet.dst_port >= 1024
+                and packet.dst_mac is not None
+            ):
+                verified_mac = packet.dst_mac
+                identity_status = "verified_udp_server_reversed"
+            else:
+                identity_status = "unverified_stateless"
+        elif packet.protocol == "TCP":
+            # TCP proof is resolved strictly by SYN / SYN+ACK flags in add_packet()
+            identity_status = "unverified_midstream"
+        else:
+            identity_status = "unverified_stateless"
+
         return FlowAccumulator(
             flow_id=flow_id,
             key=key,
@@ -383,7 +495,9 @@ class FlowAggregator:
             last_ts=packet.timestamp,
             src_mac=packet.src_mac,
             dst_mac=packet.dst_mac,
-            device_id=packet.device_id or self.default_device_id,
+            device_id=dev_id,
+            verified_mac=verified_mac,
+            identity_status=identity_status,
         )
 
     def _finalize_flow(self, acc: FlowAccumulator) -> RawNetworkFlow:
