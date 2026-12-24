@@ -298,8 +298,11 @@ class FeatureEngineer:
             is_unverified_flow = flow.identity_status in (
                 "unverified_midstream",
                 "unverified_stateless",
+                "ambiguous_simultaneous_syn",
+                "configured_unverified_endpoint",
                 "verified_syn_no_mac",
                 "verified_synack_no_mac",
+                "verified_udp_client_no_mac",
             )
             trusted_mac = (
                 flow.verified_mac

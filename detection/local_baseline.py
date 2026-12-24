@@ -148,6 +148,7 @@ class LocalBaselineTracker:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.evictions_performed: int = 0
         self.evictions_deferred: int = 0
+        self.current_deferred_excess: int = 0
         self.last_capacity_pressure_note: str | None = None
         self._init_schema()
 
@@ -521,8 +522,11 @@ class LocalBaselineTracker:
                 is_explicit_unverified = metadata.identity_status in (
                     "unverified_midstream",
                     "unverified_stateless",
+                    "ambiguous_simultaneous_syn",
+                    "configured_unverified_endpoint",
                     "verified_syn_no_mac",
                     "verified_synack_no_mac",
+                    "verified_udp_client_no_mac",
                 )
                 raw_mac_candidate = (
                     metadata.verified_mac
@@ -596,6 +600,8 @@ class LocalBaselineTracker:
         with self._lock:
             try:
                 cur = self._conn.cursor()
+                cur.execute("SELECT 1 FROM protected_scopes WHERE host_scope = ?", (clean,))
+                already_pinned = cur.fetchone() is not None
                 cur.execute(
                     """
                     INSERT INTO protected_scopes (host_scope, pinned_utc)
@@ -604,6 +610,19 @@ class LocalBaselineTracker:
                     """,
                     (clean, now_iso),
                 )
+                if not already_pinned:
+                    cur.execute("SELECT 1 FROM baseline_scopes WHERE host_scope = ?", (clean,))
+                    in_baseline = cur.fetchone() is not None
+                    cur.execute("SELECT COUNT(*) FROM baseline_scopes")
+                    total = int(cur.fetchone()[0])
+                    if total > self.max_tracked_scopes:
+                        self.current_deferred_excess = max(0, total - self.max_tracked_scopes)
+                        if in_baseline:
+                            self.evictions_deferred += 1
+                        self.last_capacity_pressure_note = (
+                            f"Capacity pressure: {total}/{self.max_tracked_scopes} tracked scopes retained "
+                            f"(current protected excess: {self.current_deferred_excess})."
+                        )
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -622,18 +641,20 @@ class LocalBaselineTracker:
                 raise
 
     def get_capacity_status(self) -> dict[str, Any]:
-        """Return bounded-storage capacity, deferral, and eviction telemetry."""
+        """Return bounded-storage capacity, pressure, and cumulative eviction telemetry."""
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("SELECT COUNT(*) FROM baseline_scopes")
             tracked = int(cur.fetchone()[0])
             cur.execute("SELECT COUNT(*) FROM protected_scopes")
             pinned = int(cur.fetchone()[0])
+        current_excess = max(0, tracked - self.max_tracked_scopes)
         return {
             "tracked_scopes": tracked,
             "max_tracked_scopes": self.max_tracked_scopes,
             "pinned_scopes": pinned,
             "capacity_pressure_active": tracked > self.max_tracked_scopes,
+            "current_deferred_excess": current_excess,
             "evictions_performed": self.evictions_performed,
             "evictions_deferred": self.evictions_deferred,
             "note": self.last_capacity_pressure_note,
@@ -642,13 +663,21 @@ class LocalBaselineTracker:
     def _evict_if_over_capacity_locked(
         self,
         protected_scopes: set[str] | None = None,
+        *,
+        new_protected_count: int = 0,
     ) -> dict[str, int]:
-        """Keep SQLite tracked scopes bounded without EVER evicting protected scopes."""
+        """Keep SQLite tracked scopes bounded without EVER evicting protected scopes.
+
+        Only explicitly pinned/caller-protected scopes are excluded from eviction; transient
+        unprotected scopes in a batch remain eligible victims so large batches cannot
+        bypass ``max_tracked_scopes``.
+        """
         cur = self._conn.cursor()
         cur.execute("SELECT COUNT(*) FROM baseline_scopes")
         total = int(cur.fetchone()[0])
         excess = total - self.max_tracked_scopes
         if excess <= 0:
+            self.current_deferred_excess = 0
             self.last_capacity_pressure_note = None
             return {"evicted": 0, "deferred": 0}
 
@@ -684,25 +713,36 @@ class LocalBaselineTracker:
             )
 
         victims = [str(r[0]) for r in cur.fetchall()]
-        for victim in victims:
-            cur.execute("DELETE FROM baseline_feature_stats WHERE host_scope = ?", (victim,))
-            cur.execute("DELETE FROM device_anomaly_events WHERE host_scope = ?", (victim,))
-            cur.execute("DELETE FROM device_categorical_stats WHERE host_scope = ?", (victim,))
-            cur.execute("DELETE FROM device_warmup_samples WHERE host_scope = ?", (victim,))
-            cur.execute("DELETE FROM device_aliases WHERE canonical_scope = ?", (victim,))
-            cur.execute("DELETE FROM baseline_scopes WHERE host_scope = ?", (victim,))
+        if victims:
+            # Batch-delete in SQLite parameter chunks to keep large-batch eviction fast
+            chunk_size = 200
+            for start in range(0, len(victims), chunk_size):
+                chunk = victims[start : start + chunk_size]
+                ph = ", ".join("?" for _ in chunk)
+                cur.execute(f"DELETE FROM baseline_feature_stats WHERE host_scope IN ({ph})", chunk)
+                cur.execute(f"DELETE FROM device_anomaly_events WHERE host_scope IN ({ph})", chunk)
+                cur.execute(f"DELETE FROM device_categorical_stats WHERE host_scope IN ({ph})", chunk)
+                cur.execute(f"DELETE FROM device_warmup_samples WHERE host_scope IN ({ph})", chunk)
+                cur.execute(f"DELETE FROM device_aliases WHERE canonical_scope IN ({ph})", chunk)
+                cur.execute(f"DELETE FROM baseline_scopes WHERE host_scope IN ({ph})", chunk)
 
         self.evictions_performed += len(victims)
-        deferred = excess - len(victims)
-        if deferred > 0:
-            self.evictions_deferred += deferred
+        remaining_total = total - len(victims)
+        unresolved_excess = max(0, excess - len(victims))
+        self.current_deferred_excess = unresolved_excess
+        # Only increment cumulative evictions_deferred when newly admitted protected scopes
+        # prevented full eviction; steady-state updates on already-pinned scopes add 0.
+        deferred_now = min(unresolved_excess, max(0, int(new_protected_count)))
+        if deferred_now > 0:
+            self.evictions_deferred += deferred_now
+        if unresolved_excess > 0:
             self.last_capacity_pressure_note = (
-                f"Capacity pressure: {total - len(victims)}/{self.max_tracked_scopes} tracked scopes retained; "
-                f"deferred eviction of {deferred} protected scope(s)."
+                f"Capacity pressure: {remaining_total}/{self.max_tracked_scopes} tracked scopes retained "
+                f"(current protected excess: {unresolved_excess})."
             )
         else:
             self.last_capacity_pressure_note = None
-        return {"evicted": len(victims), "deferred": deferred}
+        return {"evicted": len(victims), "deferred": deferred_now}
 
     def _count_recent_anomalies_readonly_locked(
         self, host_scope: str, now: datetime
@@ -1307,10 +1347,29 @@ class LocalBaselineTracker:
                     for host_scope, meta_obj, now_iso in categorical_events:
                         self._update_categorical_counts_locked(host_scope, meta_obj, now_iso)
 
-                    protected = set(scope_cache.keys()) | {
+                    caller_protected = {
                         s.strip() for s in (protected_scopes or ()) if s and s.strip()
                     }
-                    self._evict_if_over_capacity_locked(protected_scopes=protected)
+                    cur.execute("SELECT host_scope FROM protected_scopes")
+                    persisted_pinned = {str(r[0]) for r in cur.fetchall()}
+                    all_protected_set = caller_protected | persisted_pinned
+                    # Reserve up to remaining unpinned capacity slots for the most recent
+                    # active batch entries so sequential warm-up isn't evicted mid-flow while
+                    # preventing large batches from exceeding max_tracked_scopes (SEC-02).
+                    unpinned_slots = max(0, self.max_tracked_scopes - len(all_protected_set))
+                    active_candidates = [sc for sc in scope_cache.keys() if sc not in all_protected_set]
+                    recent_unpinned_keep = (
+                        set(active_candidates[-unpinned_slots:]) if unpinned_slots > 0 else set()
+                    )
+                    new_protected_count = sum(
+                        1
+                        for sc, entry in scope_cache.items()
+                        if entry[4] and sc in all_protected_set
+                    )
+                    self._evict_if_over_capacity_locked(
+                        protected_scopes=caller_protected | recent_unpinned_keep,
+                        new_protected_count=new_protected_count,
+                    )
                     self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -1338,16 +1397,18 @@ class LocalBaselineTracker:
         return res[0] if res else False
 
     def reset_scope(self, host_scope: str) -> None:
-        """Clear stored baseline statistics, warmup buffers, categorical counts, and anomaly history."""
+        """Clear stored baseline statistics, warmup buffers, categorical counts, aliases, and anomaly history."""
+        clean_scope = host_scope.strip()
         with self._lock:
             try:
                 cur = self._conn.cursor()
-                cur.execute("DELETE FROM baseline_feature_stats WHERE host_scope = ?", (host_scope,))
-                cur.execute("DELETE FROM device_anomaly_events WHERE host_scope = ?", (host_scope,))
-                cur.execute("DELETE FROM device_categorical_stats WHERE host_scope = ?", (host_scope,))
-                cur.execute("DELETE FROM device_warmup_samples WHERE host_scope = ?", (host_scope,))
-                cur.execute("DELETE FROM protected_scopes WHERE host_scope = ?", (host_scope,))
-                cur.execute("DELETE FROM baseline_scopes WHERE host_scope = ?", (host_scope,))
+                cur.execute("DELETE FROM baseline_feature_stats WHERE host_scope = ?", (clean_scope,))
+                cur.execute("DELETE FROM device_anomaly_events WHERE host_scope = ?", (clean_scope,))
+                cur.execute("DELETE FROM device_categorical_stats WHERE host_scope = ?", (clean_scope,))
+                cur.execute("DELETE FROM device_warmup_samples WHERE host_scope = ?", (clean_scope,))
+                cur.execute("DELETE FROM device_aliases WHERE canonical_scope = ?", (clean_scope,))
+                cur.execute("DELETE FROM protected_scopes WHERE host_scope = ?", (clean_scope,))
+                cur.execute("DELETE FROM baseline_scopes WHERE host_scope = ?", (clean_scope,))
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()

@@ -7,8 +7,8 @@ import math
 import queue
 import threading
 import time
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Mapping
 
 from detection.contracts import RawNetworkFlow
 
@@ -18,6 +18,8 @@ from agent.platform_adapter import (
     InterfaceInfo,
     ParsedPacket,
     PlatformAdapter,
+    normalize_mac_address,
+    normalize_mac_list,
     validate_parsed_packet,
 )
 from agent.window_aggregator import WindowAggregator
@@ -46,6 +48,7 @@ class CollectorConfig:
     expiration_poll_interval_sec: float = 0.25
     device_id: str | None = None
     local_macs: tuple[str, ...] = ()
+    device_mac_map: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.packet_queue_size < 1:
@@ -66,6 +69,16 @@ class CollectorConfig:
             raise ValueError("max_active_flows must be >= 1.")
         if self.max_tracked_sources < 1:
             raise ValueError("max_tracked_sources must be >= 1.")
+        norm_macs = normalize_mac_list(self.local_macs)
+        object.__setattr__(self, "local_macs", norm_macs)
+        clean_map: dict[str, str] = {}
+        for raw_mac, raw_dev in (self.device_mac_map or {}).items():
+            norm = normalize_mac_address(raw_mac)
+            dev_str = str(raw_dev or "").strip()
+            if norm is None or not dev_str:
+                raise ValueError(f"Invalid device_mac_map entry: {raw_mac!r} -> {raw_dev!r}")
+            clean_map[norm] = dev_str
+        object.__setattr__(self, "device_mac_map", clean_map)
 
 
 @dataclass(frozen=True)
@@ -123,6 +136,7 @@ class NetworkCollector:
             window_aggregator=self._window_aggregator,
             default_device_id=self.config.device_id,
             local_macs=set(self.config.local_macs),
+            device_mac_map=self.config.device_mac_map,
         )
 
         self._packet_queue: queue.Queue[ParsedPacket] = queue.Queue(maxsize=self.config.packet_queue_size)

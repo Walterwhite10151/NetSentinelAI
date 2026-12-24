@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -483,9 +484,11 @@ def test_p1_midstream_synack_and_reverse_first_flow_identity(tmp_path: Path):
         agg_b = FlowAggregator()
         flows_b = agg_b.process_packet(p_synack_first) + agg_b.process_packet(p_client_ack)
         assert len(flows_b) == 1
-        # Raw source/dest MACs preserved separately; verified_mac points to CLIENT, NEVER server!
-        assert flows_b[0].src_mac == server_mac_norm
-        assert flows_b[0].dst_mac == client_mac_norm
+        # Canonical orientation flips server->client SYN+ACK into client->server with client MAC
+        assert flows_b[0].src_mac == client_mac_norm
+        assert flows_b[0].dst_mac == server_mac_norm
+        assert flows_b[0].src_ip == "192.168.1.20"
+        assert flows_b[0].dst_ip == "93.184.216.34"
         assert flows_b[0].verified_mac == client_mac_norm
         assert flows_b[0].identity_status == "verified_synack_reversed"
 
@@ -543,7 +546,7 @@ def test_p1_midstream_synack_and_reverse_first_flow_identity(tmp_path: Path):
         assert len(flows_e) == 1
         assert flows_e[0].identity_status == "configured"
 
-        # Case F: Inbound UDP server reply + local_macs configured + raw L3 fallback
+        # Case F: Unsolicited inbound UDP stays unverified; matched DNS req+resp and P2P checks
         p_udp_reply = parse_scapy_packet(
             Ether(src=server_mac, dst=client_mac) / IP(src="8.8.8.8", dst="192.168.1.20") / UDP(sport=53, dport=52000),
             interface_name="eth0",
@@ -568,7 +571,7 @@ def test_p1_midstream_synack_and_reverse_first_flow_identity(tmp_path: Path):
         assert scopes[2] == ("eth0", "unverified_midstream_fallback")  # Case C unverified
         assert scopes[3] == (f"mac:{client_mac_norm}", "mac_derived")  # Case D reverse+SYN
         assert scopes[4] == ("device:workstation-02", "configured_device_id")  # Case E configured
-        assert scopes[5] == (f"mac:{client_mac_norm}", "mac_derived")  # Case F UDP reply reversed
+        assert scopes[5] == ("eth0", "unverified_stateless_fallback")  # Case F unsolicited UDP stays unverified
         assert scopes[6] == ("eth0", "unverified_stateless_fallback")  # Case F ambiguous P2P
 
         # With explicit local_macs configured on FlowAggregator, even symmetric local inbound gets client MAC!
@@ -636,11 +639,12 @@ def test_p2_protected_scopes_never_evicted_across_overflow_and_reopen(tmp_path: 
         for idx in range(1, 6):
             assert tracker.get_scope_summary(f"dev:pinned-{idx}") is not None
 
-        # 5. Repeated eviction attempts when all remaining scopes are protected stay zero-eviction
+        # 5. Repeated updates to already-pinned scopes keep zero evictions & zero deferred inflation
         prev_performed = cap["evictions_performed"]
         tracker.update_batch_if_safe(batch_all_protected)
         assert tracker.get_capacity_status()["evictions_performed"] == prev_performed
-        assert tracker.get_capacity_status()["evictions_deferred"] > cap["evictions_deferred"]
+        assert tracker.get_capacity_status()["evictions_deferred"] == cap["evictions_deferred"]
+        assert tracker.get_capacity_status()["current_deferred_excess"] == 2
     finally:
         tracker.close()
 
@@ -658,5 +662,358 @@ def test_p2_protected_scopes_never_evicted_across_overflow_and_reopen(tmp_path: 
         assert reopened.get_scope_summary("dev:pinned-5") is None
         assert reopened.get_scope_summary("dev:pinned-1") is not None
         assert reopened.get_capacity_status()["capacity_pressure_active"] is False
+    finally:
+        reopened.close()
+
+
+# ---------------------------------------------------------------------------
+# Second Audit Remediation Regression Tests (SEC-01 .. SEC-08)
+# ---------------------------------------------------------------------------
+
+
+def _scapy_tcp_len(
+    ts: float, smac: str, dmac: str, sip: str, dip: str, sport: int, dport: int, flags: str, payload_len: int = 20
+):
+    pkt = Ether(src=smac, dst=dmac) / IP(src=sip, dst=dip, len=40 + payload_len) / TCP(sport=sport, dport=dport, flags=flags)
+    pkt.time = ts
+    return parse_scapy_packet(pkt, interface_name="eth0")
+
+
+def test_sec01_reverse_first_orientation_window_and_downstream_baseline(tmp_path: Path):
+    """SEC-01: SYN-ACK first and delayed SYN reorient all endpoints/counters & avoid false drift."""
+    cli_mac = "aa:bb:cc:dd:ee:01"
+    srv_mac = "00:11:22:33:44:55"
+    fe = FeatureEngineer()
+    tracker = LocalBaselineTracker(db_path=tmp_path / "sec01.db", min_warmup_flows=3)
+    agg = FlowAggregator(idle_timeout_sec=10.0)
+    try:
+        # Warm baseline on 4 normal SYN-first client HTTPS flows
+        warm_flows: list[RawNetworkFlow] = []
+        for i in range(4):
+            sp = 51000 + i
+            warm_flows.extend(agg.process_packet(_scapy_tcp_len(10.0 + i, cli_mac, srv_mac, "192.168.1.10", "93.184.216.34", sp, 443, "S", 100)))
+            warm_flows.extend(agg.process_packet(_scapy_tcp_len(10.05 + i, srv_mac, cli_mac, "93.184.216.34", "192.168.1.10", 443, sp, "SA", 500)))
+            warm_flows.extend(agg.process_packet(_scapy_tcp_len(10.1 + i, cli_mac, srv_mac, "192.168.1.10", "93.184.216.34", sp, 443, "R", 0)))
+        mat_w, metas_w, _ = fe.transform_raw_flows(warm_flows)
+        for idx, m in enumerate(metas_w):
+            sc, _ = tracker.resolve_scope_for_metadata(m)
+            tracker.update_if_safe(mat_w[idx], sc, Verdict.NORMAL, 0.1, 0.1, m.timestamp_utc, metadata=m)
+
+        # Identical HTTPS connections observed SYN+ACK FIRST (5 flows across ephemeral ports)
+        rev_flows: list[RawNetworkFlow] = []
+        for k in range(5):
+            sp = 52000 + k
+            rev_flows.extend(agg.process_packet(_scapy_tcp_len(20.0 + k, srv_mac, cli_mac, "93.184.216.34", "192.168.1.10", 443, sp, "SA", 500)))
+            rev_flows.extend(agg.process_packet(_scapy_tcp_len(20.05 + k, cli_mac, srv_mac, "192.168.1.10", "93.184.216.34", sp, 443, "A", 100)))
+            rev_flows.extend(agg.process_packet(_scapy_tcp_len(20.1 + k, cli_mac, srv_mac, "192.168.1.10", "93.184.216.34", sp, 443, "R", 0)))
+        assert len(rev_flows) == 5
+        for rf in rev_flows:
+            assert rf.src_ip == "192.168.1.10"
+            assert rf.dst_ip == "93.184.216.34"
+            assert rf.dst_port == 443
+            assert rf.src_mac == cli_mac and rf.dst_mac == srv_mac
+            assert rf.total_fwd_packets == 2 and rf.total_bwd_packets == 1
+            assert rf.total_fwd_bytes == 180 and rf.total_bwd_bytes == 540
+            assert rf.src_unique_dst_ports_window == 1
+
+        # Server must NEVER accumulate ephemeral destination ports in WindowAggregator
+        assert agg.window_aggregator.get_unique_port_count("93.184.216.34", now=25.0) == 1
+        assert agg.window_aggregator.get_unique_port_count("192.168.1.10", now=25.0) == 1
+
+        mat_r, metas_r, _ = fe.transform_raw_flows(rev_flows)
+        for idx, mr in enumerate(metas_r):
+            sc, prov = tracker.resolve_scope_for_metadata(mr)
+            ba = tracker.assess_flow(mat_r[idx], sc, mr.timestamp_utc, identity_source=prov, record_drift_event=False, metadata=mr)
+            assert ba.is_anomalous_drift is False
+            assert ba.categorical_anomalies == []
+
+        # Multi-packet server replies before delayed client SYN reorients cleanly without double counting
+        agg.process_packet(_scapy_tcp_len(40.0, srv_mac, cli_mac, "93.184.216.34", "192.168.1.10", 443, 53000, "PA", 200))
+        agg.process_packet(_scapy_tcp_len(40.1, srv_mac, cli_mac, "93.184.216.34", "192.168.1.10", 443, 53000, "PA", 300))
+        # While midstream & unconfirmed, server window must stay clean
+        assert agg.window_aggregator.get_unique_port_count("93.184.216.34", now=40.1) == 1
+        agg.process_packet(_scapy_tcp_len(40.2, cli_mac, srv_mac, "192.168.1.10", "93.184.216.34", 53000, 443, "S", 60))
+        late_flows = agg.process_packet(_scapy_tcp_len(40.3, srv_mac, cli_mac, "93.184.216.34", "192.168.1.10", 443, 53000, "RA", 0))
+        assert len(late_flows) == 1
+        lf = late_flows[0]
+        assert lf.src_ip == "192.168.1.10" and lf.dst_ip == "93.184.216.34"
+        assert lf.dst_port == 443
+        assert lf.total_fwd_packets == 1 and lf.total_bwd_packets == 3
+        assert lf.verified_mac == cli_mac
+        assert lf.identity_status == "verified_syn_reversed"
+        assert agg.window_aggregator.get_unique_port_count("93.184.216.34", now=40.3) == 1
+
+        # Negative case: mid-stream flow with NO handshake remains unverified and resets after timeout
+        agg.process_packet(_scapy_tcp_len(60.0, srv_mac, cli_mac, "93.184.216.34", "192.168.1.10", 443, 53001, "PA", 120))
+        mid = agg.process_packet(_scapy_tcp_len(75.0, cli_mac, srv_mac, "192.168.1.10", "93.184.216.34", 53001, 443, "S", 20))
+        assert len(mid) == 1
+        assert mid[0].identity_status == "unverified_midstream" and mid[0].verified_mac is None
+        recreated = agg.flush_all()
+        assert len(recreated) == 1 and recreated[0].identity_status == "verified_syn"
+    finally:
+        tracker.close()
+
+
+def test_sec02_batch_capacity_bypass_blocked_across_pinned_scenarios(tmp_path: Path):
+    """SEC-02: Large batches of 500 transient scopes cannot bypass max_tracked_scopes."""
+    t0 = datetime(2026, 12, 24, 15, 0, 0, tzinfo=timezone.utc)
+    base = _profile_vec()
+
+    # 1. cap=3, 0 pinned + Batch-500 -> stays <= 3
+    t_zero = LocalBaselineTracker(db_path=tmp_path / "sec02_0.db", min_warmup_flows=3, max_tracked_scopes=3)
+    try:
+        batch_500 = [(base, f"ip:b0-{k}", Verdict.NORMAL, 0.1, 0.1, t0 + timedelta(seconds=k)) for k in range(500)]
+        t_zero.update_batch_if_safe(batch_500)
+        cap0 = t_zero.get_capacity_status()
+        assert cap0["tracked_scopes"] == 3
+        assert cap0["evictions_performed"] == 497
+    finally:
+        t_zero.close()
+
+    # 2. cap=3, 1 pinned + Batch-500 -> pinned survives, total == 3
+    t_one = LocalBaselineTracker(db_path=tmp_path / "sec02_1.db", min_warmup_flows=3, max_tracked_scopes=3)
+    try:
+        t_one.pin_scope("dev:pinned-only", t0)
+        t_one.update_if_safe(base, "dev:pinned-only", Verdict.NORMAL, 0.1, 0.1, t0)
+        t_one.update_batch_if_safe([(base, f"ip:b1-{k}", Verdict.NORMAL, 0.1, 0.1, t0 + timedelta(seconds=k)) for k in range(500)])
+        assert t_one.get_capacity_status()["tracked_scopes"] == 3
+        assert t_one.get_scope_summary("dev:pinned-only") is not None
+    finally:
+        t_one.close()
+
+    # 3. cap=3, 5 pinned + repeated Batch-500 + sequential + reopen -> strictly 5 pinned scopes!
+    db5 = tmp_path / "sec02_5.db"
+    t_five = LocalBaselineTracker(db_path=db5, min_warmup_flows=3, max_tracked_scopes=3)
+    try:
+        for i in range(5):
+            sc = f"dev:pinned-{i}"
+            t_five.pin_scope(sc, t0)
+            t_five.update_if_safe(base, sc, Verdict.NORMAL, 0.1, 0.1, t0)
+        for round_idx in range(2):
+            t_five.update_batch_if_safe(
+                [(base, f"ip:r{round_idx}-{k}", Verdict.NORMAL, 0.1, 0.1, t0 + timedelta(minutes=round_idx, seconds=k)) for k in range(500)]
+            )
+            assert t_five.get_capacity_status()["tracked_scopes"] == 5
+        for j in range(10):
+            t_five.update_if_safe(base, f"ip:seq-{j}", Verdict.NORMAL, 0.1, 0.1, t0 + timedelta(minutes=5, seconds=j))
+        cap5 = t_five.get_capacity_status()
+        assert cap5["tracked_scopes"] == 5
+        assert cap5["pinned_scopes"] == 5
+        assert cap5["evictions_performed"] == 1010
+        assert cap5["current_deferred_excess"] == 2
+    finally:
+        t_five.close()
+
+    reopened = LocalBaselineTracker(db_path=db5, min_warmup_flows=3, max_tracked_scopes=3)
+    try:
+        assert reopened.get_capacity_status()["tracked_scopes"] == 5
+        assert reopened.get_capacity_status()["pinned_scopes"] == 5
+    finally:
+        reopened.close()
+
+
+def test_sec03_mac_normalization_across_collector_and_aggregator():
+    """SEC-03: Equivalent MAC formats normalize cleanly; invalid/multicast entries are rejected."""
+    srv_mac = "00:11:22:33:44:55"
+    cli_mac_colon = "aa:bb:cc:dd:ee:01"
+    for fmt in ("AA-BB-CC-DD-EE-01", "aa:bb:cc:dd:ee:01", "AABBCCDDEE01", " aabb.ccdd.ee01 "):
+        cfg = CollectorConfig(local_macs=(fmt,))
+        assert cfg.local_macs == (cli_mac_colon,)
+        agg = FlowAggregator(local_macs=(fmt,))
+        assert agg.local_macs == frozenset({cli_mac_colon})
+        pkt_in = _scapy_tcp_len(1.0, srv_mac, cli_mac_colon, "93.184.216.34", "192.168.1.10", 443, 55000, "PA")
+        agg.process_packet(pkt_in)
+        flow = agg.flush_all()[0]
+        assert flow.identity_status == "verified_local_inbound"
+        assert flow.verified_mac == cli_mac_colon
+
+    for bad in ("not-a-mac", "ff:ff:ff:ff:ff:ff", "01:00:5e:00:00:01", "   "):
+        with pytest.raises(ValueError):
+            CollectorConfig(local_macs=(bad,))
+        with pytest.raises(ValueError):
+            FlowAggregator(local_macs=(bad,))
+
+
+def test_sec04_configured_device_identity_vs_verified_mac():
+    """SEC-04: Never stamp server MAC into verified_mac; prevent default_device_id multi-host collapse."""
+    srv_mac = "00:11:22:33:44:55"
+    cli_1 = "aa:bb:cc:dd:ee:01"
+    cli_2 = "aa:bb:cc:dd:ee:02"
+    other_mac = "aa:bb:cc:dd:ee:99"
+
+    # 1. Server-first midstream flow with default_device_id keeps verified_mac=None
+    agg_def = FlowAggregator(default_device_id="sensor-host")
+    agg_def.process_packet(_scapy_tcp_len(1.0, srv_mac, cli_1, "93.184.216.34", "192.168.1.10", 443, 56000, "PA"))
+    f_srv = agg_def.flush_all()[0]
+    assert f_srv.device_id == "sensor-host"
+    assert f_srv.verified_mac is None
+    assert f_srv.identity_status == "configured_unverified_endpoint"
+
+    # 2. Client-first SYN with default_device_id verifies client MAC
+    agg_def.process_packet(_scapy_tcp_len(2.0, cli_1, srv_mac, "192.168.1.10", "93.184.216.34", 56001, 443, "S"))
+    f_cli = agg_def.flush_all()[0]
+    assert f_cli.device_id == "sensor-host"
+    assert f_cli.verified_mac == cli_1
+    assert f_cli.identity_status == "configured"
+
+    # 3. Multiple local_macs + default_device_id must NOT merge unrelated endpoints
+    agg_multi = FlowAggregator(default_device_id="shared-gateway", local_macs=(cli_1, cli_2))
+    agg_multi.process_packet(_scapy_tcp_len(3.0, cli_1, srv_mac, "192.168.1.10", "93.184.216.34", 56002, 443, "PA"))
+    agg_multi.process_packet(_scapy_tcp_len(3.1, srv_mac, cli_2, "93.184.216.34", "192.168.1.11", 443, 56003, "PA"))
+    flows_multi = agg_multi.flush_all()
+    assert flows_multi[0].device_id is None and flows_multi[0].verified_mac == cli_1
+    assert flows_multi[1].device_id is None and flows_multi[1].verified_mac == cli_2
+
+    # 4. Explicit device_mac_map maps each endpoint MAC cleanly while leaving unknown unlisted
+    agg_map = FlowAggregator(
+        default_device_id="ignored-default",
+        device_mac_map={"AA-BB-CC-DD-EE-01": "ws-01", "AABBCCDDEE02": "ws-02"},
+    )
+    agg_map.process_packet(_scapy_tcp_len(4.0, cli_1, srv_mac, "192.168.1.10", "93.184.216.34", 56004, 443, "PA"))
+    agg_map.process_packet(_scapy_tcp_len(4.1, srv_mac, cli_2, "93.184.216.34", "192.168.1.11", 443, 56005, "PA"))
+    agg_map.process_packet(_scapy_tcp_len(4.2, srv_mac, other_mac, "93.184.216.34", "192.168.1.99", 443, 56006, "PA"))
+    fm = agg_map.flush_all()
+    assert fm[0].device_id == "ws-01" and fm[0].verified_mac == cli_1 and fm[0].identity_status == "configured"
+    assert fm[1].device_id == "ws-02" and fm[1].verified_mac == cli_2 and fm[1].src_ip == "192.168.1.11"
+    assert fm[2].device_id is None and fm[2].verified_mac is None and fm[2].identity_status == "unverified_midstream"
+
+
+def test_sec05_capacity_telemetry_no_inflation_on_pinned_updates(tmp_path: Path):
+    """SEC-05: Repeated normal updates to already-pinned scopes do not inflate evictions_deferred."""
+    t0 = datetime(2026, 12, 24, 15, 30, 0, tzinfo=timezone.utc)
+    base = _profile_vec()
+    tracker = LocalBaselineTracker(db_path=tmp_path / "sec05.db", min_warmup_flows=3, max_tracked_scopes=3)
+    try:
+        for i in range(5):
+            sc = f"dev:pinned-{i}"
+            tracker.pin_scope(sc, t0)
+            tracker.update_if_safe(base, sc, Verdict.NORMAL, 0.1, 0.1, t0 + timedelta(seconds=i))
+        cap_before = tracker.get_capacity_status()
+        assert cap_before["capacity_pressure_active"] is True
+        assert cap_before["current_deferred_excess"] == 2
+        assert cap_before["evictions_deferred"] == 2
+
+        for k in range(50):
+            tracker.update_if_safe(base, "dev:pinned-0", Verdict.NORMAL, 0.1, 0.1, t0 + timedelta(minutes=1, seconds=k))
+        cap_after = tracker.get_capacity_status()
+        assert cap_after["evictions_deferred"] == cap_before["evictions_deferred"]
+        assert cap_after["current_deferred_excess"] == 2
+    finally:
+        tracker.close()
+
+
+def test_sec06_simultaneous_tcp_syn_and_retransmissions():
+    """SEC-06: Retransmissions preserve initiator; opposite-direction simultaneous SYN flags ambiguity."""
+    mac_a = "aa:bb:cc:dd:ee:01"
+    mac_b = "aa:bb:cc:dd:ee:99"
+    srv = "00:11:22:33:44:55"
+
+    # Same-direction SYN retransmission preserves mac_a
+    agg = FlowAggregator()
+    agg.process_packet(_scapy_tcp_len(1.0, mac_a, srv, "192.168.1.10", "93.184.216.34", 57001, 443, "S"))
+    agg.process_packet(_scapy_tcp_len(1.2, mac_a, srv, "192.168.1.10", "93.184.216.34", 57001, 443, "S"))
+    f_retx = agg.flush_all()[0]
+    assert f_retx.identity_status == "verified_syn" and f_retx.verified_mac == mac_a and f_retx.syn_count == 2
+
+    # SYN+ACK retransmission preserves client MAC
+    agg.process_packet(_scapy_tcp_len(2.0, srv, mac_a, "93.184.216.34", "192.168.1.10", 443, 57002, "SA"))
+    agg.process_packet(_scapy_tcp_len(2.2, srv, mac_a, "93.184.216.34", "192.168.1.10", 443, 57002, "SA"))
+    f_saret = agg.flush_all()[0]
+    assert f_saret.identity_status == "verified_synack_reversed" and f_saret.verified_mac == mac_a
+
+    # Opposite-direction simultaneous SYN flags ambiguity instead of overwriting mac_a with mac_b
+    agg.process_packet(_scapy_tcp_len(3.0, mac_a, mac_b, "192.168.1.10", "192.168.1.50", 57003, 57004, "S"))
+    agg.process_packet(_scapy_tcp_len(3.01, mac_b, mac_a, "192.168.1.50", "192.168.1.10", 57004, 57003, "S"))
+    f_sim = agg.flush_all()[0]
+    assert f_sim.identity_status == "ambiguous_simultaneous_syn"
+    assert f_sim.verified_mac is None
+    assert f_sim.total_fwd_packets == 1 and f_sim.total_bwd_packets == 1
+
+    _, metas, _ = FeatureEngineer().transform_raw_flows([f_sim])
+    assert metas[0].host_scope == "eth0"
+
+
+def test_sec07_udp_stateless_identity_and_unsolicited_inbound():
+    """SEC-07: Unsolicited inbound UDP/53 stays unverified; matched outbound DNS request+response works."""
+    cli = "aa:bb:cc:dd:ee:01"
+    srv = "00:11:22:33:44:55"
+
+    def _udp(ts: float, sm: str, dm: str, sip: str, dip: str, sp: int, dp: int, ipv6: bool = False):
+        ip_l = IPv6(src=sip, dst=dip) if ipv6 else IP(src=sip, dst=dip)
+        pkt = Ether(src=sm, dst=dm) / ip_l / UDP(sport=sp, dport=dp)
+        pkt.time = ts
+        return parse_scapy_packet(pkt, interface_name="eth0")
+
+    agg = FlowAggregator()
+    # 1. Negative: unsolicited inbound UDP from 9.9.9.9:53 MUST stay unverified_stateless
+    agg.process_packet(_udp(1.0, srv, cli, "9.9.9.9", "192.168.1.20", 53, 52000))
+    # 2. Outbound private-client DNS request + matching response
+    agg.process_packet(_udp(2.0, cli, srv, "192.168.1.20", "8.8.8.8", 52001, 53))
+    agg.process_packet(_udp(2.02, srv, cli, "8.8.8.8", "192.168.1.20", 53, 52001))
+    # 3. Ambiguous / nonstandard / DHCP / test-net / global cases without local_macs
+    agg.process_packet(_udp(3.0, cli, srv, "192.168.1.20", "192.168.1.2", 52002, 53))     # priv-to-priv
+    agg.process_packet(_udp(4.0, cli, srv, "1.1.1.1", "8.8.8.8", 52003, 53))              # pub-to-pub
+    agg.process_packet(_udp(5.0, cli, srv, "203.0.113.10", "8.8.8.8", 52004, 53))         # RFC5737 TEST-NET
+    agg.process_packet(_udp(6.0, cli, srv, "192.168.1.20", "1.1.1.1", 52005, 8443))       # nonstandard port
+    agg.process_packet(_udp(7.0, cli, "ff:ff:ff:ff:ff:ff", "0.0.0.0", "255.255.255.255", 68, 67))  # DHCP discover
+    agg.process_packet(_udp(8.0, cli, srv, "fd00::20", "2001:4860:4860::8888", 52006, 53, ipv6=True))  # IPv6 ULA DNS
+    agg.process_packet(_udp(9.0, cli, srv, "2606:4700:4700::1111", "2001:4860:4860::8888", 52007, 53, ipv6=True))  # IPv6 pub
+
+    flows = agg.flush_all()
+    assert flows[0].identity_status == "unverified_stateless" and flows[0].verified_mac is None
+    assert flows[1].identity_status == "verified_udp_client" and flows[1].verified_mac == cli and flows[1].total_bwd_packets == 1
+    assert flows[2].identity_status == "unverified_stateless" and flows[2].verified_mac is None
+    assert flows[3].identity_status == "unverified_stateless" and flows[3].verified_mac is None
+    assert flows[4].identity_status == "unverified_stateless" and flows[4].verified_mac is None
+    assert flows[5].identity_status == "unverified_stateless" and flows[5].verified_mac is None
+    assert flows[6].identity_status == "unverified_stateless" and flows[6].verified_mac is None
+    assert flows[7].identity_status == "verified_udp_client" and flows[7].verified_mac == cli
+    assert flows[8].identity_status == "unverified_stateless" and flows[8].verified_mac is None
+
+
+def test_sec08_reset_scope_cleans_all_dependent_aliases(tmp_path: Path):
+    """SEC-08: reset_scope deletes all scope rows including device_aliases while preserving others."""
+    db_path = tmp_path / "sec08.db"
+    t0 = datetime(2026, 12, 24, 16, 0, 0, tzinfo=timezone.utc)
+    base = _profile_vec()
+    tracker = LocalBaselineTracker(db_path=db_path, min_warmup_flows=3)
+    try:
+        for sc in ("dev:alpha", "dev:beta"):
+            for i in range(3):
+                tracker.update_if_safe(base, sc, Verdict.NORMAL, 0.1, 0.1, t0 + timedelta(seconds=i))
+        tracker.pin_scope("dev:alpha", t0)
+        tracker.register_device_alias("ip:10.0.0.10", "dev:alpha", now_utc=t0)
+        tracker.rebind_device_ip("dev:alpha", new_src_ip="10.0.0.11", src_mac="aa:bb:cc:dd:ee:01", now_utc=t0)
+        tracker.register_device_alias("ip:10.0.0.20", "dev:beta", now_utc=t0)
+        tracker.record_anomaly_observation("dev:alpha", 5.0, 2, now_utc=t0)
+
+        tracker.reset_scope("dev:alpha")
+        tracker.reset_scope("dev:alpha")  # Idempotent second reset
+    finally:
+        tracker.close()
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        for tbl, col in [
+            ("baseline_scopes", "host_scope"),
+            ("baseline_feature_stats", "host_scope"),
+            ("device_anomaly_events", "host_scope"),
+            ("device_categorical_stats", "host_scope"),
+            ("device_warmup_samples", "host_scope"),
+            ("protected_scopes", "host_scope"),
+            ("device_aliases", "canonical_scope"),
+        ]:
+            assert conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {col} = 'dev:alpha'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM device_aliases WHERE canonical_scope = 'dev:beta'").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    reopened = LocalBaselineTracker(db_path=db_path, min_warmup_flows=3)
+    try:
+        meta_stale = FlowMetadata(flow_id="stale", src_ip="10.0.0.11")
+        sc_after, _ = reopened.resolve_scope_for_metadata(meta_stale, allow_ephemeral_ip_fallback=False)
+        assert sc_after != "dev:alpha"
+        meta_beta = FlowMetadata(flow_id="beta", src_ip="10.0.0.20")
+        assert reopened.resolve_scope_for_metadata(meta_beta) == ("dev:beta", "dhcp_rebound_alias")
     finally:
         reopened.close()

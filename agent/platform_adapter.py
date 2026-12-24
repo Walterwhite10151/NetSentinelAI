@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Iterable, Literal, Protocol, Sequence, runtime_checkable
 
 ProtocolName = Literal["TCP", "UDP", "ICMP", "OTHER"]
 
@@ -87,6 +87,25 @@ def is_locally_administered_mac(mac: str | None) -> bool:
         return False
     first_octet = int(norm[:2], 16)
     return bool(first_octet & 0x02)
+
+
+def normalize_mac_list(raw_macs: Iterable[Any] | None) -> tuple[str, ...]:
+    """Normalize configured local MAC strings, rejecting malformed or multicast/broadcast values."""
+    if not raw_macs:
+        return ()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_macs:
+        text = "" if item is None else str(item).strip()
+        if not text:
+            raise ValueError("Empty/whitespace MAC entry is not permitted in local_macs.")
+        norm = normalize_mac_address(text)
+        if norm is None:
+            raise ValueError(f"Invalid or non-unicast MAC address in local_macs: {item!r}")
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return tuple(cleaned)
 
 
 @dataclass(frozen=True)
@@ -816,6 +835,9 @@ __all__ = [
     "ProtocolName",
     "ScapyCaptureBackend",
     "classify_capture_exception",
+    "is_locally_administered_mac",
+    "normalize_mac_address",
+    "normalize_mac_list",
     "normalize_os_name",
     "parse_scapy_packet",
     "validate_parsed_packet",

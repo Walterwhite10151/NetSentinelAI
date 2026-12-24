@@ -9,9 +9,18 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from typing import Iterable, Mapping
+
 from detection.contracts import RawNetworkFlow
 
-from agent.platform_adapter import MAX_IP_PACKET_BYTES, ParsedPacket, ProtocolName, validate_parsed_packet
+from agent.platform_adapter import (
+    MAX_IP_PACKET_BYTES,
+    ParsedPacket,
+    ProtocolName,
+    normalize_mac_address,
+    normalize_mac_list,
+    validate_parsed_packet,
+)
 from agent.window_aggregator import WindowAggregator
 
 MAX_FLOW_DURATION_SEC = 86_400.0
@@ -43,9 +52,26 @@ class OnlineStats:
         return math.sqrt(max(0.0, self.m2 / self.count))
 
 
+_RESERVED_DOC_NETS_V4 = (
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+)
+_CGNAT_NET_V4 = ipaddress.ip_network("100.64.0.0/10")
+_RESERVED_DOC_NET_V6 = ipaddress.ip_network("2001:db8::/32")
+
+
 def _is_private_or_local_ip(ip_text: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip_text)
+        if addr.is_unspecified or addr.is_multicast:
+            return False
+        if isinstance(addr, ipaddress.IPv4Address):
+            if any(addr in net for net in _RESERVED_DOC_NETS_V4):
+                return False
+            return bool(addr.is_private or addr.is_link_local or addr in _CGNAT_NET_V4)
+        if addr in _RESERVED_DOC_NET_V6:
+            return False
         return bool(addr.is_private or addr.is_link_local)
     except ValueError:
         return False
@@ -54,6 +80,14 @@ def _is_private_or_local_ip(ip_text: str) -> bool:
 def _is_global_ip(ip_text: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip_text)
+        if addr.is_unspecified or addr.is_multicast:
+            return False
+        if isinstance(addr, ipaddress.IPv4Address):
+            if any(addr in net for net in _RESERVED_DOC_NETS_V4) or addr in _CGNAT_NET_V4:
+                return False
+            return bool(addr.is_global)
+        if addr in _RESERVED_DOC_NET_V6:
+            return False
         return bool(addr.is_global)
     except ValueError:
         return False
@@ -78,8 +112,16 @@ class FlowAccumulator:
     device_id: str | None = None
     verified_mac: str | None = None
     identity_status: str = "unverified_stateless"
-    _saw_syn: bool = False
+    _saw_fwd_syn: bool = False
+    _saw_bwd_syn: bool = False
     _saw_synack: bool = False
+    _ambiguous_handshake: bool = False
+    _direction_confirmed: bool = False
+    _reoriented: bool = False
+    _window_recorded: bool = False
+    _explicit_packet_device_id: bool = False
+    _configured_default_device: bool = False
+    _local_mac_verified: bool = False
 
     total_fwd_packets: int = 0
     total_bwd_packets: int = 0
@@ -109,6 +151,20 @@ class FlowAccumulator:
     rst_seen: bool = False
     max_unique_dst_ports: int = 1
 
+    def reorient_to_reverse(self) -> None:
+        """Flip all flow endpoints and directional accumulators to canonical client->server orientation."""
+        self.src_ip, self.dst_ip = self.dst_ip, self.src_ip
+        self.src_port, self.dst_port = self.dst_port, self.src_port
+        self.src_mac, self.dst_mac = self.dst_mac, self.src_mac
+        self.total_fwd_packets, self.total_bwd_packets = self.total_bwd_packets, self.total_fwd_packets
+        self.total_fwd_bytes, self.total_bwd_bytes = self.total_bwd_bytes, self.total_fwd_bytes
+        self.fwd_len_stats, self.bwd_len_stats = self.bwd_len_stats, self.fwd_len_stats
+        self.fwd_iat_stats, self.bwd_iat_stats = self.bwd_iat_stats, self.fwd_iat_stats
+        self.last_fwd_ts, self.last_bwd_ts = self.last_bwd_ts, self.last_fwd_ts
+        self.fwd_fin_seen, self.bwd_fin_seen = self.bwd_fin_seen, self.fwd_fin_seen
+        self._saw_fwd_syn, self._saw_bwd_syn = self._saw_bwd_syn, self._saw_fwd_syn
+        self._reoriented = not self._reoriented
+
     def add_packet(self, packet: ParsedPacket, is_forward: bool) -> None:
         """Update flow accumulators in O(1) time and O(1) space."""
         ts = packet.timestamp
@@ -135,6 +191,9 @@ class FlowAccumulator:
                 self.dst_mac = packet.dst_mac
             if self.device_id is None and packet.device_id is not None:
                 self.device_id = packet.device_id
+                self._explicit_packet_device_id = True
+                if not self._local_mac_verified:
+                    self.identity_status = "configured"
             if self.last_fwd_ts is not None:
                 self.fwd_iat_stats.update(max(0.0, (ts - self.last_fwd_ts) * 1000.0))
             self.last_fwd_ts = ts if self.last_fwd_ts is None else max(self.last_fwd_ts, ts)
@@ -149,6 +208,9 @@ class FlowAccumulator:
                 self.dst_mac = packet.src_mac
             if self.device_id is None and packet.device_id is not None:
                 self.device_id = packet.device_id
+                self._explicit_packet_device_id = True
+                if not self._local_mac_verified:
+                    self.identity_status = "configured"
             if self.last_bwd_ts is not None:
                 self.bwd_iat_stats.update(max(0.0, (ts - self.last_bwd_ts) * 1000.0))
             self.last_bwd_ts = ts if self.last_bwd_ts is None else max(self.last_bwd_ts, ts)
@@ -158,44 +220,68 @@ class FlowAccumulator:
 
         if self.protocol == "TCP":
             if packet.syn and not packet.ack:
-                # Pure SYN packet explicitly identifies TCP client initiator regardless of packet arrival order
-                self._saw_syn = True
-                if self.device_id is None:
-                    if packet.src_mac is not None:
-                        self.verified_mac = packet.src_mac
-                        self.identity_status = "verified_syn" if is_forward else "verified_syn_reversed"
-                    elif packet.src_mac is None and self.verified_mac is None:
-                        self.identity_status = "verified_syn_no_mac"
-            elif packet.syn and packet.ack and not self._saw_syn:
-                # Pure SYN+ACK proves sender is server responder; client endpoint is destination
+                if is_forward:
+                    # Same-direction SYN or SYN retransmission preserves client initiator proof
+                    self._saw_fwd_syn = True
+                    self._direction_confirmed = True
+                    if not self._ambiguous_handshake and not self._local_mac_verified:
+                        if self.src_mac is not None:
+                            self.verified_mac = self.src_mac
+                        elif packet.src_mac is not None:
+                            self.verified_mac = packet.src_mac
+                        if self._explicit_packet_device_id:
+                            self.identity_status = "configured"
+                        elif self._configured_default_device:
+                            self.identity_status = "configured" if self.verified_mac else "configured_unverified_endpoint"
+                        elif self.verified_mac is not None:
+                            self.identity_status = (
+                                "verified_syn_reversed"
+                                if self._reoriented
+                                else "verified_syn"
+                            )
+                        else:
+                            self.identity_status = "verified_syn_no_mac"
+                else:
+                    # Reverse pure SYN when forward SYN already exists => simultaneous open ambiguity
+                    self._saw_bwd_syn = True
+                    if self._saw_fwd_syn:
+                        self._ambiguous_handshake = True
+                        self._direction_confirmed = False
+                        if not self._local_mac_verified:
+                            self.verified_mac = None
+                        self.identity_status = "ambiguous_simultaneous_syn"
+            elif packet.syn and packet.ack and not self._ambiguous_handshake:
                 self._saw_synack = True
-                if self.device_id is None:
-                    client_mac = packet.dst_mac if is_forward else packet.src_mac
+                self._direction_confirmed = True
+                if not self._saw_fwd_syn and not self._local_mac_verified:
+                    client_mac = self.src_mac if self.src_mac is not None else (
+                        packet.src_mac if is_forward else packet.dst_mac
+                    )
                     if client_mac is not None:
                         self.verified_mac = client_mac
+                    if self._explicit_packet_device_id:
+                        self.identity_status = "configured"
+                    elif self._configured_default_device:
+                        self.identity_status = "configured" if self.verified_mac else "configured_unverified_endpoint"
+                    elif self.verified_mac is not None:
                         self.identity_status = (
-                            "verified_synack_reversed" if is_forward else "verified_synack_client"
+                            "verified_synack_reversed" if not is_forward else "verified_synack_client"
                         )
                     else:
                         self.identity_status = "verified_synack_no_mac"
             elif (
-                not self._saw_syn
+                not self._saw_fwd_syn
+                and not self._saw_bwd_syn
                 and not self._saw_synack
-                and self.device_id is None
-                and self.identity_status not in ("verified_local_outbound", "verified_local_inbound")
+                and not self._local_mac_verified
             ):
                 self.verified_mac = None
-                self.identity_status = "unverified_midstream"
-            elif (
-                self._saw_synack
-                and not self._saw_syn
-                and self.device_id is None
-                and self.verified_mac is None
-                and not is_forward
-                and packet.src_mac is not None
-            ):
-                self.verified_mac = packet.src_mac
-                self.identity_status = "verified_synack_client"
+                if self._explicit_packet_device_id:
+                    self.identity_status = "configured"
+                elif self._configured_default_device:
+                    self.identity_status = "configured_unverified_endpoint"
+                else:
+                    self.identity_status = "unverified_midstream"
 
             if packet.syn:
                 self.syn_count += 1
@@ -254,7 +340,7 @@ class FlowAccumulator:
             src_mac=self.src_mac,
             dst_mac=self.dst_mac,
             verified_mac=self.verified_mac,
-            identity_status=("configured" if self.device_id else self.identity_status),
+            identity_status=self.identity_status,
             src_unique_dst_ports_window=unique_ports,
         )
 
@@ -281,7 +367,8 @@ class FlowAggregator:
         close_on_single_fin: bool = False,
         window_aggregator: WindowAggregator | None = None,
         default_device_id: str | None = None,
-        local_macs: set[str] | frozenset[str] | None = None,
+        local_macs: Iterable[str] | None = None,
+        device_mac_map: Mapping[str, str] | None = None,
     ) -> None:
         if idle_timeout_sec <= 0.0 or not math.isfinite(idle_timeout_sec):
             raise ValueError("idle_timeout_sec must be positive and finite.")
@@ -302,9 +389,15 @@ class FlowAggregator:
         self.default_device_id = (
             default_device_id.strip() if default_device_id and default_device_id.strip() else None
         )
-        self.local_macs: frozenset[str] = frozenset(
-            m.strip().lower() for m in (local_macs or ()) if m and m.strip()
-        )
+        self.local_macs: frozenset[str] = frozenset(normalize_mac_list(local_macs))
+        clean_map: dict[str, str] = {}
+        for raw_mac, raw_dev in (device_mac_map or {}).items():
+            norm = normalize_mac_address(raw_mac)
+            dev_str = str(raw_dev or "").strip()
+            if norm is None or not dev_str:
+                raise ValueError(f"Invalid device_mac_map entry: {raw_mac!r} -> {raw_dev!r}")
+            clean_map[norm] = dev_str
+        self.device_mac_map: dict[str, str] = clean_map
 
         self._active_flows: OrderedDict[FlowKey, FlowAccumulator] = OrderedDict()
         self._flow_seq: int = 0
@@ -363,7 +456,12 @@ class FlowAggregator:
 
             acc = self._create_accumulator(key, packet)
             self._active_flows[key] = acc
-            is_forward = True
+            is_forward = (
+                packet.src_ip == acc.src_ip
+                and packet.src_port == acc.src_port
+                and packet.dst_ip == acc.dst_ip
+                and packet.dst_port == acc.dst_port
+            )
         else:
             self._active_flows.move_to_end(key)
             is_forward = (
@@ -372,12 +470,30 @@ class FlowAggregator:
                 and packet.dst_ip == acc.dst_ip
                 and packet.dst_port == acc.dst_port
             )
+            # Reorient multi-packet unconfirmed TCP flows once handshake proof resolves initiator
+            if (
+                acc.protocol == "TCP"
+                and not acc._direction_confirmed
+                and not acc._ambiguous_handshake
+            ):
+                if packet.syn and not packet.ack and not is_forward:
+                    acc.reorient_to_reverse()
+                    is_forward = True
+                elif packet.syn and packet.ack and is_forward:
+                    acc.reorient_to_reverse()
+                    is_forward = False
 
         acc.add_packet(packet, is_forward=is_forward)
 
-        # Update cross-flow 60s destination-port window only on forward initiator traffic
-        if is_forward and packet.protocol in ("TCP", "UDP"):
+        # Update cross-flow 60s destination-port window only after canonical client direction is confirmed
+        if (
+            acc.protocol in ("TCP", "UDP")
+            and acc._direction_confirmed
+            and not acc._ambiguous_handshake
+            and (is_forward or not acc._window_recorded)
+        ):
             win_count = self.window_aggregator.record(acc.src_ip, acc.dst_port, packet.timestamp)
+            acc._window_recorded = True
             if win_count > acc.max_unique_dst_ports:
                 acc.max_unique_dst_ports = win_count
 
@@ -441,63 +557,130 @@ class FlowAggregator:
         ).hexdigest()[:12]
         flow_id = f"flow-{digest}-{self._flow_seq}"
 
-        dev_id = packet.device_id or self.default_device_id
+        pkt_src_mac = normalize_mac_address(packet.src_mac) if packet.src_mac else None
+        pkt_dst_mac = normalize_mac_address(packet.dst_mac) if packet.dst_mac else None
+        in_local_src = pkt_src_mac is not None and (pkt_src_mac in self.local_macs or pkt_src_mac in self.device_mac_map)
+        in_local_dst = pkt_dst_mac is not None and (pkt_dst_mac in self.local_macs or pkt_dst_mac in self.device_mac_map)
+
+        initial_reversed = False
+        local_mac_verified = False
         verified_mac: str | None = None
-        if dev_id is not None:
-            identity_status = "configured"
-            verified_mac = packet.src_mac
-        elif self.local_macs and (packet.src_mac in self.local_macs) ^ (packet.dst_mac in self.local_macs):
-            if packet.src_mac in self.local_macs:
-                verified_mac = packet.src_mac
+        direction_confirmed = False
+        identity_status = "unverified_stateless"
+
+        matched_local_mac: str | None = None
+        if in_local_src ^ in_local_dst:
+            local_mac_verified = True
+            direction_confirmed = True
+            if in_local_src:
+                matched_local_mac = pkt_src_mac
+                verified_mac = pkt_src_mac
                 identity_status = "verified_local_outbound"
             else:
-                verified_mac = packet.dst_mac
+                matched_local_mac = pkt_dst_mac
+                verified_mac = pkt_dst_mac
                 identity_status = "verified_local_inbound"
+                initial_reversed = True
+        elif packet.protocol == "TCP":
+            if packet.syn and not packet.ack:
+                direction_confirmed = True
+                if pkt_src_mac is not None:
+                    verified_mac = pkt_src_mac
+                    identity_status = "verified_syn"
+                else:
+                    identity_status = "verified_syn_no_mac"
+            elif packet.syn and packet.ack:
+                # Server SYN+ACK observed first -> flip canonical flow to client->server immediately
+                initial_reversed = True
+                direction_confirmed = True
+                if pkt_dst_mac is not None:
+                    verified_mac = pkt_dst_mac
+                    identity_status = "verified_synack_reversed"
+                else:
+                    identity_status = "verified_synack_no_mac"
+            else:
+                identity_status = "unverified_midstream"
         elif packet.protocol == "UDP":
-            # Distinguish outbound client -> external DNS/service from inbound server reply;
-            # symmetric or peer-to-peer UDP stays unverified_stateless without local_macs.
+            # Only conservative outbound private/local ephemeral client -> public well-known service
+            # establishes client role without independent local_macs evidence; unsolicited inbound UDP
+            # from remote well-known ports stays unverified_stateless.
             if (
                 _is_private_or_local_ip(packet.src_ip)
                 and _is_global_ip(packet.dst_ip)
                 and packet.src_port >= 1024
                 and packet.dst_port <= 1023
-                and packet.src_mac is not None
             ):
-                verified_mac = packet.src_mac
-                identity_status = "verified_udp_client"
-            elif (
-                _is_global_ip(packet.src_ip)
-                and _is_private_or_local_ip(packet.dst_ip)
-                and packet.src_port <= 1023
-                and packet.dst_port >= 1024
-                and packet.dst_mac is not None
-            ):
-                verified_mac = packet.dst_mac
-                identity_status = "verified_udp_server_reversed"
+                direction_confirmed = True
+                if pkt_src_mac is not None:
+                    verified_mac = pkt_src_mac
+                    identity_status = "verified_udp_client"
+                else:
+                    identity_status = "verified_udp_client_no_mac"
             else:
                 identity_status = "unverified_stateless"
-        elif packet.protocol == "TCP":
-            # TCP proof is resolved strictly by SYN / SYN+ACK flags in add_packet()
-            identity_status = "unverified_midstream"
+
+        # Resolve logical configured device_id safely without merging unrelated endpoints or stamping server MACs
+        explicit_pkt_dev = packet.device_id.strip() if packet.device_id and packet.device_id.strip() else None
+        dev_id: str | None = None
+        configured_default = False
+
+        if matched_local_mac is not None and matched_local_mac in self.device_mac_map:
+            dev_id = self.device_mac_map[matched_local_mac]
+            identity_status = "configured"
+        elif explicit_pkt_dev is not None:
+            dev_id = explicit_pkt_dev
+            if not local_mac_verified and not direction_confirmed:
+                verified_mac = None
+            identity_status = "configured"
+        elif self.default_device_id is not None:
+            configured_known_macs = self.local_macs | frozenset(self.device_mac_map.keys())
+            if len(configured_known_macs) == 1:
+                if matched_local_mac is not None:
+                    dev_id = self.default_device_id
+                    configured_default = True
+                    identity_status = "configured"
+            elif len(configured_known_macs) > 1:
+                # Never collapse multiple configured local MACs under one default_device_id
+                dev_id = None
+            else:
+                dev_id = self.default_device_id
+                configured_default = True
+                if not direction_confirmed:
+                    verified_mac = None
+                    identity_status = "configured_unverified_endpoint"
+                else:
+                    identity_status = "configured" if verified_mac is not None else "configured_unverified_endpoint"
+
+        if initial_reversed:
+            acc_src_ip, acc_dst_ip = packet.dst_ip, packet.src_ip
+            acc_src_port, acc_dst_port = packet.dst_port, packet.src_port
+            acc_src_mac, acc_dst_mac = pkt_dst_mac, pkt_src_mac
         else:
-            identity_status = "unverified_stateless"
+            acc_src_ip, acc_dst_ip = packet.src_ip, packet.dst_ip
+            acc_src_port, acc_dst_port = packet.src_port, packet.dst_port
+            acc_src_mac, acc_dst_mac = pkt_src_mac, pkt_dst_mac
 
         return FlowAccumulator(
             flow_id=flow_id,
             key=key,
-            src_ip=packet.src_ip,
-            dst_ip=packet.dst_ip,
-            src_port=packet.src_port,
-            dst_port=packet.dst_port,
+            src_ip=acc_src_ip,
+            dst_ip=acc_dst_ip,
+            src_port=acc_src_port,
+            dst_port=acc_dst_port,
             protocol=packet.protocol,
             interface_name=packet.interface_name or "default",
             first_ts=packet.timestamp,
             last_ts=packet.timestamp,
-            src_mac=packet.src_mac,
-            dst_mac=packet.dst_mac,
+            src_mac=acc_src_mac,
+            dst_mac=acc_dst_mac,
             device_id=dev_id,
             verified_mac=verified_mac,
             identity_status=identity_status,
+            _direction_confirmed=direction_confirmed,
+            _reoriented=initial_reversed,
+            _explicit_packet_device_id=explicit_pkt_dev is not None,
+            _configured_default_device=configured_default,
+            _local_mac_verified=local_mac_verified,
         )
 
     def _finalize_flow(self, acc: FlowAccumulator) -> RawNetworkFlow:
