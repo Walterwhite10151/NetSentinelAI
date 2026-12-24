@@ -309,7 +309,7 @@ class FeatureEngineer:
                 if flow.verified_mac is not None
                 else (flow.src_mac if flow.identity_status == "unspecified" and flow.src_mac else None)
             )
-            if flow.device_id and flow.device_id.strip():
+            if not is_unverified_flow and flow.device_id and flow.device_id.strip():
                 scope = f"device:{flow.device_id.strip()}"
             elif not is_unverified_flow and trusted_mac and trusted_mac.strip():
                 scope = f"mac:{trusted_mac.strip().lower()}"

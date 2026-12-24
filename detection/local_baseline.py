@@ -512,13 +512,6 @@ class LocalBaselineTracker:
 
         if metadata is not None:
             with self._lock:
-                if metadata.device_id and metadata.device_id.strip():
-                    dev_key = f"device:{metadata.device_id.strip()}"
-                    aliased = self._lookup_alias_locked(dev_key, now_iso)
-                    if aliased is not None and aliased[2] == "verified":
-                        return aliased[0], aliased[1]
-                    return dev_key, "configured_device_id"
-
                 is_explicit_unverified = metadata.identity_status in (
                     "unverified_midstream",
                     "unverified_stateless",
@@ -528,6 +521,12 @@ class LocalBaselineTracker:
                     "verified_synack_no_mac",
                     "verified_udp_client_no_mac",
                 )
+                if not is_explicit_unverified and metadata.device_id and metadata.device_id.strip():
+                    dev_key = f"device:{metadata.device_id.strip()}"
+                    aliased = self._lookup_alias_locked(dev_key, now_iso)
+                    if aliased is not None and aliased[2] == "verified":
+                        return aliased[0], aliased[1]
+                    return dev_key, "configured_device_id"
                 raw_mac_candidate = (
                     metadata.verified_mac
                     if metadata.verified_mac is not None

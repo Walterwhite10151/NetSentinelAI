@@ -229,10 +229,8 @@ class FlowAccumulator:
                             self.verified_mac = self.src_mac
                         elif packet.src_mac is not None:
                             self.verified_mac = packet.src_mac
-                        if self._explicit_packet_device_id:
+                        if self._explicit_packet_device_id or self._configured_default_device:
                             self.identity_status = "configured"
-                        elif self._configured_default_device:
-                            self.identity_status = "configured" if self.verified_mac else "configured_unverified_endpoint"
                         elif self.verified_mac is not None:
                             self.identity_status = (
                                 "verified_syn_reversed"
@@ -259,10 +257,8 @@ class FlowAccumulator:
                     )
                     if client_mac is not None:
                         self.verified_mac = client_mac
-                    if self._explicit_packet_device_id:
+                    if self._explicit_packet_device_id or self._configured_default_device:
                         self.identity_status = "configured"
-                    elif self._configured_default_device:
-                        self.identity_status = "configured" if self.verified_mac else "configured_unverified_endpoint"
                     elif self.verified_mac is not None:
                         self.identity_status = (
                             "verified_synack_reversed" if not is_forward else "verified_synack_client"
@@ -278,8 +274,6 @@ class FlowAccumulator:
                 self.verified_mac = None
                 if self._explicit_packet_device_id:
                     self.identity_status = "configured"
-                elif self._configured_default_device:
-                    self.identity_status = "configured_unverified_endpoint"
                 else:
                     self.identity_status = "unverified_midstream"
 
@@ -619,7 +613,11 @@ class FlowAggregator:
             else:
                 identity_status = "unverified_stateless"
 
-        # Resolve logical configured device_id safely without merging unrelated endpoints or stamping server MACs
+        # Assign logical device_id ONLY when supported by explicit endpoint attribution:
+        # 1) matching device_mac_map entry,
+        # 2) explicit packet-level packet.device_id, or
+        # 3) default_device_id paired with an unambiguous single local_macs endpoint match.
+        # Unmapped default_device_id stays collector config only and never collapses endpoints.
         explicit_pkt_dev = packet.device_id.strip() if packet.device_id and packet.device_id.strip() else None
         dev_id: str | None = None
         configured_default = False
@@ -634,22 +632,13 @@ class FlowAggregator:
             identity_status = "configured"
         elif self.default_device_id is not None:
             configured_known_macs = self.local_macs | frozenset(self.device_mac_map.keys())
-            if len(configured_known_macs) == 1:
-                if matched_local_mac is not None:
-                    dev_id = self.default_device_id
-                    configured_default = True
-                    identity_status = "configured"
-            elif len(configured_known_macs) > 1:
-                # Never collapse multiple configured local MACs under one default_device_id
-                dev_id = None
-            else:
+            if len(configured_known_macs) == 1 and matched_local_mac is not None:
                 dev_id = self.default_device_id
                 configured_default = True
-                if not direction_confirmed:
-                    verified_mac = None
-                    identity_status = "configured_unverified_endpoint"
-                else:
-                    identity_status = "configured" if verified_mac is not None else "configured_unverified_endpoint"
+                identity_status = "configured"
+            else:
+                # Preserve verified SYN / SYN+ACK / local MAC / unverified endpoint provenance cleanly
+                dev_id = None
 
         if initial_reversed:
             acc_src_ip, acc_dst_ip = packet.dst_ip, packet.src_ip

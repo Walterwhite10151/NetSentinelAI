@@ -834,48 +834,109 @@ def test_sec03_mac_normalization_across_collector_and_aggregator():
             FlowAggregator(local_macs=(bad,))
 
 
-def test_sec04_configured_device_identity_vs_verified_mac():
-    """SEC-04: Never stamp server MAC into verified_mac; prevent default_device_id multi-host collapse."""
+def test_sec04_configured_device_identity_vs_verified_mac(tmp_path: Path):
+    """SEC-04: Never merge unknown endpoints under default_device_id or promote unverified IDs."""
     srv_mac = "00:11:22:33:44:55"
     cli_1 = "aa:bb:cc:dd:ee:01"
     cli_2 = "aa:bb:cc:dd:ee:02"
     other_mac = "aa:bb:cc:dd:ee:99"
 
-    # 1. Server-first midstream flow with default_device_id keeps verified_mac=None
-    agg_def = FlowAggregator(default_device_id="sensor-host")
-    agg_def.process_packet(_scapy_tcp_len(1.0, srv_mac, cli_1, "93.184.216.34", "192.168.1.10", 443, 56000, "PA"))
-    f_srv = agg_def.flush_all()[0]
-    assert f_srv.device_id == "sensor-host"
-    assert f_srv.verified_mac is None
-    assert f_srv.identity_status == "configured_unverified_endpoint"
+    fe = FeatureEngineer()
+    tracker = LocalBaselineTracker(db_path=tmp_path / "sec04.db", min_warmup_flows=2)
+    try:
+        # Collector with default_device_id ONLY (no local_macs or device_mac_map):
+        agg_def = FlowAggregator(default_device_id="sensor-host")
+        assert agg_def.default_device_id == "sensor-host"
 
-    # 2. Client-first SYN with default_device_id verifies client MAC
-    agg_def.process_packet(_scapy_tcp_len(2.0, cli_1, srv_mac, "192.168.1.10", "93.184.216.34", 56001, 443, "S"))
-    f_cli = agg_def.flush_all()[0]
-    assert f_cli.device_id == "sensor-host"
-    assert f_cli.verified_mac == cli_1
-    assert f_cli.identity_status == "configured"
+        # 1. Default ID, no local_macs, unknown client SYN -> must NOT inherit sensor-host
+        agg_def.process_packet(_scapy_tcp_len(1.0, cli_1, srv_mac, "192.168.1.10", "93.184.216.34", 56001, 443, "S"))
+        # 2. Default ID, no local_macs, reverse-first SYN+ACK from second client -> isolated under cli_2
+        agg_def.process_packet(_scapy_tcp_len(2.0, srv_mac, cli_2, "93.184.216.34", "192.168.1.11", 443, 56002, "SA"))
+        # 3. Unknown midstream endpoint with default_device_id -> unverified, never inherits sensor-host
+        agg_def.process_packet(_scapy_tcp_len(3.0, srv_mac, other_mac, "93.184.216.34", "192.168.1.99", 443, 56003, "PA"))
+        def_flows = agg_def.flush_all()
+        f_syn, f_sa, f_mid = def_flows[0], def_flows[1], def_flows[2]
 
-    # 3. Multiple local_macs + default_device_id must NOT merge unrelated endpoints
-    agg_multi = FlowAggregator(default_device_id="shared-gateway", local_macs=(cli_1, cli_2))
-    agg_multi.process_packet(_scapy_tcp_len(3.0, cli_1, srv_mac, "192.168.1.10", "93.184.216.34", 56002, 443, "PA"))
-    agg_multi.process_packet(_scapy_tcp_len(3.1, srv_mac, cli_2, "93.184.216.34", "192.168.1.11", 443, 56003, "PA"))
-    flows_multi = agg_multi.flush_all()
-    assert flows_multi[0].device_id is None and flows_multi[0].verified_mac == cli_1
-    assert flows_multi[1].device_id is None and flows_multi[1].verified_mac == cli_2
+        assert f_syn.device_id is None and f_syn.verified_mac == cli_1 and f_syn.identity_status == "verified_syn"
+        assert f_sa.device_id is None and f_sa.verified_mac == cli_2 and f_sa.identity_status == "verified_synack_reversed"
+        assert f_mid.device_id is None and f_mid.verified_mac is None and f_mid.identity_status == "unverified_midstream"
 
-    # 4. Explicit device_mac_map maps each endpoint MAC cleanly while leaving unknown unlisted
-    agg_map = FlowAggregator(
-        default_device_id="ignored-default",
-        device_mac_map={"AA-BB-CC-DD-EE-01": "ws-01", "AABBCCDDEE02": "ws-02"},
-    )
-    agg_map.process_packet(_scapy_tcp_len(4.0, cli_1, srv_mac, "192.168.1.10", "93.184.216.34", 56004, 443, "PA"))
-    agg_map.process_packet(_scapy_tcp_len(4.1, srv_mac, cli_2, "93.184.216.34", "192.168.1.11", 443, 56005, "PA"))
-    agg_map.process_packet(_scapy_tcp_len(4.2, srv_mac, other_mac, "93.184.216.34", "192.168.1.99", 443, 56006, "PA"))
-    fm = agg_map.flush_all()
-    assert fm[0].device_id == "ws-01" and fm[0].verified_mac == cli_1 and fm[0].identity_status == "configured"
-    assert fm[1].device_id == "ws-02" and fm[1].verified_mac == cli_2 and fm[1].src_ip == "192.168.1.11"
-    assert fm[2].device_id is None and fm[2].verified_mac is None and fm[2].identity_status == "unverified_midstream"
+        _, def_metas, _ = fe.transform_raw_flows(def_flows)
+        def_scopes = [tracker.resolve_scope_for_metadata(m) for m in def_metas]
+        assert def_scopes[0] == (f"mac:{cli_1}", "mac_randomized_warning")
+        assert def_scopes[1] == (f"mac:{cli_2}", "mac_randomized_warning")
+        assert def_scopes[0][0] != def_scopes[1][0]
+        assert def_scopes[2] == ("eth0", "unverified_midstream_fallback")
+        assert all(s != "device:sensor-host" for s, _ in def_scopes)
+
+        # 4. Explicit single local_macs + default_device_id binds matched endpoint only; unlisted stays isolated
+        agg_single = FlowAggregator(default_device_id="sensor-host", local_macs=(cli_1,))
+        agg_single.process_packet(_scapy_tcp_len(4.0, srv_mac, cli_1, "93.184.216.34", "192.168.1.10", 443, 56004, "PA"))
+        agg_single.process_packet(_scapy_tcp_len(4.1, srv_mac, cli_2, "93.184.216.34", "192.168.1.11", 443, 56005, "PA"))
+        f_s = agg_single.flush_all()
+        assert f_s[0].device_id == "sensor-host" and f_s[0].verified_mac == cli_1 and f_s[0].identity_status == "configured"
+        assert f_s[1].device_id is None and f_s[1].verified_mac is None and f_s[1].identity_status == "unverified_midstream"
+
+        # 5. Multiple local_macs + default_device_id must NOT merge distinct endpoints
+        agg_multi = FlowAggregator(default_device_id="shared-gateway", local_macs=(cli_1, cli_2))
+        agg_multi.process_packet(_scapy_tcp_len(5.0, cli_1, srv_mac, "192.168.1.10", "93.184.216.34", 56006, 443, "PA"))
+        agg_multi.process_packet(_scapy_tcp_len(5.1, srv_mac, cli_2, "93.184.216.34", "192.168.1.11", 443, 56007, "PA"))
+        fm_multi = agg_multi.flush_all()
+        assert fm_multi[0].device_id is None and fm_multi[0].verified_mac == cli_1
+        assert fm_multi[1].device_id is None and fm_multi[1].verified_mac == cli_2
+
+        # 6. Explicit device_mac_map maps each endpoint MAC cleanly while leaving unknown unlisted
+        agg_map = FlowAggregator(
+            default_device_id="ignored-default",
+            device_mac_map={"AA-BB-CC-DD-EE-01": "ws-01", "AABBCCDDEE02": "ws-02"},
+        )
+        agg_map.process_packet(_scapy_tcp_len(6.0, cli_1, srv_mac, "192.168.1.10", "93.184.216.34", 56008, 443, "PA"))
+        agg_map.process_packet(_scapy_tcp_len(6.1, srv_mac, cli_2, "93.184.216.34", "192.168.1.11", 443, 56009, "PA"))
+        agg_map.process_packet(_scapy_tcp_len(6.2, srv_mac, other_mac, "93.184.216.34", "192.168.1.99", 443, 56010, "PA"))
+        fm_map = agg_map.flush_all()
+
+        # 7. Explicit packet-level device_id preserves device identity without trusting server MAC
+        pkt_explicit = _scapy_tcp_len(7.0, srv_mac, cli_1, "93.184.216.34", "192.168.1.10", 443, 56011, "PA")
+        assert pkt_explicit is not None
+        pkt_explicit_with_id = ParsedPacket(
+            timestamp=pkt_explicit.timestamp,
+            src_ip=pkt_explicit.src_ip,
+            dst_ip=pkt_explicit.dst_ip,
+            src_port=pkt_explicit.src_port,
+            dst_port=pkt_explicit.dst_port,
+            protocol=pkt_explicit.protocol,
+            ip_len=pkt_explicit.ip_len,
+            ack=pkt_explicit.ack,
+            psh=pkt_explicit.psh,
+            interface_name=pkt_explicit.interface_name,
+            src_mac=pkt_explicit.src_mac,
+            dst_mac=pkt_explicit.dst_mac,
+            device_id="explicit-endpoint-9",
+        )
+        agg_def.process_packet(pkt_explicit_with_id)
+        f_pkt_dev = agg_def.flush_all()[0]
+        assert f_pkt_dev.device_id == "explicit-endpoint-9" and f_pkt_dev.verified_mac is None and f_pkt_dev.identity_status == "configured"
+
+        # 8. FeatureEngineer & LocalBaselineTracker refuse to promote an unverified device_id into a trusted device scope
+        synthetic_unverified = f_mid.model_copy(
+            update={
+                "flow_id": "unv-dev-flow",
+                "device_id": "sensor-host",
+                "src_mac": srv_mac,
+                "identity_status": "configured_unverified_endpoint",
+            }
+        )
+
+        check_flows = fm_map + [f_pkt_dev, synthetic_unverified]
+        _, metas_end, _ = fe.transform_raw_flows(check_flows)
+        scopes_end = [tracker.resolve_scope_for_metadata(m) for m in metas_end]
+        assert metas_end[0].host_scope == "device:ws-01" and scopes_end[0] == ("device:ws-01", "configured_device_id")
+        assert metas_end[1].host_scope == "device:ws-02" and scopes_end[1] == ("device:ws-02", "configured_device_id")
+        assert metas_end[2].host_scope == "eth0" and scopes_end[2] == ("eth0", "unverified_midstream_fallback")
+        assert metas_end[3].host_scope == "device:explicit-endpoint-9" and scopes_end[3] == ("device:explicit-endpoint-9", "configured_device_id")
+        assert metas_end[4].host_scope == "eth0" and scopes_end[4] == ("eth0", "interface_fallback_unverified")
+    finally:
+        tracker.close()
 
 
 def test_sec05_capacity_telemetry_no_inflation_on_pinned_updates(tmp_path: Path):
