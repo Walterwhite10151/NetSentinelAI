@@ -78,13 +78,27 @@ class IngestionReport:
 
 
 def _detect_encoding(path: Path, candidates: Sequence[str]) -> str:
-    """Detect a readable text encoding from the first 64 KB of a CSV file."""
-    sample = path.read_bytes()[:65_536]
+    """Detect a readable text encoding by validating the file in bounded chunks.
+
+    Real CIC-IDS2017 files (e.g., Thursday-WorkingHours-Morning-WebAttacks) are pure
+    ASCII in the first 64 KB and contain cp1252 en-dash bytes (0x96) later in the file;
+    streaming validation prevents mid-file UnicodeDecodeError crashes without loading
+    the entire file into memory.
+    """
+    import codecs
+
+    chunk_size = 262_144
     for enc in candidates:
         try:
-            sample.decode(enc)
-            return enc
-        except UnicodeDecodeError:
+            decoder = codecs.getincrementaldecoder(enc)()
+            with path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        decoder.decode(b"", final=True)
+                        return enc
+                    decoder.decode(chunk, final=False)
+        except (UnicodeDecodeError, LookupError):
             continue
     return "latin-1"
 
