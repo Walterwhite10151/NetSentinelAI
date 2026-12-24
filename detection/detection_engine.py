@@ -214,17 +214,21 @@ class DetectionEngine:
             meta = records[idx]
             row_vec = X[idx]
             if self.baseline_tracker is not None:
+                resolved_scope, identity_src = self.baseline_tracker.resolve_scope_for_metadata(meta)
                 baseline_ctx = self.baseline_tracker.assess_flow(
                     row_vec,
-                    host_scope=meta.host_scope,
+                    host_scope=resolved_scope,
                     now_utc=meta.timestamp_utc,
+                    identity_source=identity_src,
                 )
             else:
+                resolved_scope = meta.host_scope
                 baseline_ctx = BaselineAssessment(
-                    host_scope=meta.host_scope,
+                    host_scope=resolved_scope,
                     baseline_status="WARMING_UP",
                     observed_flows=0,
                     warmup_required_flows=warmup_req,
+                    anomaly_pattern="warming_up",
                     note="Local baseline tracker disabled.",
                 )
 
@@ -244,7 +248,7 @@ class DetectionEngine:
                 baseline_updates_to_commit.append(
                     (
                         row_vec,
-                        meta.host_scope,
+                        resolved_scope,
                         decision.verdict,
                         float(raw_preds.isolation_forest_score[valid_slot]),
                         float(raw_preds.ood_distance[valid_slot]),
@@ -273,7 +277,7 @@ class DetectionEngine:
                 src_port=meta.src_port,
                 dst_port=meta.dst_port,
                 protocol=meta.protocol,
-                host_scope=meta.host_scope,
+                host_scope=resolved_scope,
                 verdict=decision.verdict,
                 attack_category=decision.attack_category,
                 severity=decision.severity,

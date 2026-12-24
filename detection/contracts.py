@@ -67,6 +67,14 @@ class RawNetworkFlow(BaseModel):
     fin_count: int = Field(0, ge=0)
     rst_count: int = Field(0, ge=0)
     psh_count: int = Field(0, ge=0)
+    device_id: str | None = Field(
+        None,
+        description="Optional stable local device identifier (decoupled from ephemeral DHCP IP).",
+    )
+    src_mac: str | None = Field(
+        None,
+        description="Optional source MAC address fallback identifier when device_id is absent.",
+    )
     src_unique_dst_ports_window: int = Field(1, ge=1, le=65535)
 
 
@@ -87,7 +95,15 @@ class FlowMetadata(BaseModel):
     protocol: str = "OTHER"
     host_scope: str = Field(
         "global",
-        description="Local baseline partition key (e.g., interface or local host IP).",
+        description="Local baseline partition key (e.g., stable device scope, interface, or host scope).",
+    )
+    device_id: str | None = Field(
+        None,
+        description="Optional stable device identifier kept separate from canonical 28-feature vectors.",
+    )
+    src_mac: str | None = Field(
+        None,
+        description="Optional source MAC address for DHCP-resilient local device scoping.",
     )
 
 
@@ -220,6 +236,12 @@ class BaselineAssessment(BaseModel):
     max_drift_z_score: float = Field(0.0, ge=0.0)
     drifted_features: list[str] = Field(default_factory=list)
     updated_baseline: bool = False
+    baseline_age_seconds: float = Field(0.0, ge=0.0)
+    first_seen_utc: datetime | None = None
+    last_seen_utc: datetime | None = None
+    anomaly_pattern: Literal["none", "warming_up", "one_off", "repeated", "sudden_shift"] = "none"
+    recent_anomaly_count: int = Field(0, ge=0)
+    identity_source: str = "explicit_scope"
     note: str = ""
 
 

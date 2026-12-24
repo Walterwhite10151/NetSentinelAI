@@ -1,0 +1,97 @@
+{
+  "_reconstruction_metadata": {
+    "status": "reconstructed_from_reports_and_code_defaults",
+    "candidate_name": "candidate_003",
+    "source_reports": [
+      "AYUSH_OPTIMIZATION_REPORT.md",
+      "AYUSH_FINAL_ML_HANDOVER.md"
+    ],
+    "reported_parameters": [
+      "Same base model hyperparameters & validation calibration comparison as candidate_002 (isotonic on rf_binary, rf_multiclass, xgb_multiclass; sigmoid on xgb_binary)",
+      "threshold.objective='recall_with_max_fpr'",
+      "threshold.target_max_fpr=0.002",
+      "export.bundle_version='2.0.0-cic2017-opt-003'",
+      "export.candidate_name='candidate_003'"
+    ],
+    "reconstructed_from_code_defaults": [
+      "search.max_candidates_per_model (3) and search grid reconstructed consistently with candidate_002",
+      "model_training.rf_min_samples_split (4), xgb_subsample (0.85), xgb_colsample_bytree (0.85), xgb_min_child_weight (2.0), iso_max_samples (4096)",
+      "Note: resulting DecisionPolicy in reported candidate_003 was attack_threshold=0.41, multiclass_attack_threshold=0.50, review_threshold=0.16; BOTNET test F1=0.0000 and external 2018 FPR=24.06% limitations still apply."
+    ]
+  },
+  "model_training": {
+    "random_state": 42,
+    "n_jobs": 2,
+    "rf_n_estimators": 140,
+    "rf_max_depth": 24,
+    "rf_min_samples_leaf": 2,
+    "rf_min_samples_split": 4,
+    "rf_max_features": "sqrt",
+    "rf_class_weight": "balanced_subsample",
+    "xgb_n_estimators": 200,
+    "xgb_max_depth": 7,
+    "xgb_learning_rate": 0.08,
+    "xgb_subsample": 0.85,
+    "xgb_colsample_bytree": 0.85,
+    "xgb_min_child_weight": 2.0,
+    "xgb_reg_alpha": 0.1,
+    "xgb_reg_lambda": 1.5,
+    "xgb_use_class_weight": true,
+    "calibration_method": "sigmoid",
+    "calibration_cv": 3,
+    "compare_calibration_methods": true,
+    "iso_n_estimators": 150,
+    "iso_contamination": 0.02,
+    "iso_max_samples": 4096,
+    "max_train_rows": null,
+    "max_eval_rows": null
+  },
+  "search": {
+    "enabled": true,
+    "max_candidates_per_model": 3,
+    "min_improvement_delta": 0.0005,
+    "rf_n_estimators_options": [140, 200],
+    "rf_max_depth_options": [18, 24, null],
+    "rf_min_samples_leaf_options": [1, 2, 4],
+    "xgb_n_estimators_options": [150, 200],
+    "xgb_max_depth_options": [6, 7, 8],
+    "xgb_learning_rate_options": [0.05, 0.08, 0.12],
+    "xgb_min_child_weight_options": [1.0, 2.0]
+  },
+  "threshold": {
+    "objective": "recall_with_max_fpr",
+    "target_max_fpr": 0.002,
+    "f_beta": 0.5,
+    "threshold_grid_min": 0.1,
+    "threshold_grid_max": 0.95,
+    "threshold_grid_step": 0.01,
+    "review_margin_below_attack": 0.25,
+    "min_review_threshold": 0.15,
+    "anomaly_benign_quantile": 0.98,
+    "ood_in_dist_quantile": 0.99,
+    "extreme_ood_multiplier": 1.75,
+    "min_category_confidence": 0.45,
+    "max_binary_disagreement": 0.35,
+    "max_multiclass_jsd": 0.3,
+    "max_multiclass_entropy": 0.75,
+    "min_multiclass_margin": 0.1
+  },
+  "evaluation": {
+    "n_calibration_bins": 10,
+    "default_binary_threshold": 0.5,
+    "target_binary_precision": 0.95,
+    "target_binary_fpr": 0.002,
+    "target_binary_recall": 0.9,
+    "target_multiclass_macro_f1": 0.9,
+    "run_decision_engine_eval": true,
+    "max_decision_engine_eval_rows": 5000
+  },
+  "export": {
+    "output_root": "models/v2",
+    "candidate_name": "candidate_003",
+    "bundle_version": "2.0.0-cic2017-opt-003",
+    "allow_overwrite": false,
+    "verify_reload": true,
+    "verify_checksums": true
+  }
+}

@@ -295,7 +295,14 @@ class FeatureEngineer:
             feat_dict = raw_flow_to_canonical_dict(flow, config=self.config)
             for j, name in enumerate(CANONICAL_FEATURE_NAMES):
                 matrix[i, j] = feat_dict[name]
-            scope = flow.interface_name.strip() if flow.interface_name and flow.interface_name.strip() else default_host_scope
+            if flow.device_id and flow.device_id.strip():
+                scope = f"device:{flow.device_id.strip()}"
+            elif flow.src_mac and flow.src_mac.strip():
+                scope = f"mac:{flow.src_mac.strip().lower()}"
+            elif flow.interface_name and flow.interface_name.strip():
+                scope = flow.interface_name.strip()
+            else:
+                scope = default_host_scope
             records.append(
                 FlowMetadata(
                     flow_id=flow.flow_id,
@@ -306,6 +313,8 @@ class FeatureEngineer:
                     dst_port=flow.dst_port,
                     protocol=flow.protocol,
                     host_scope=scope,
+                    device_id=flow.device_id,
+                    src_mac=flow.src_mac,
                 )
             )
 

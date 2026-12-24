@@ -1,0 +1,812 @@
+"""Reproducible dataset preparation workflow matching NetSentinel AI 2.0 contracts.
+
+Implements end-to-end deterministic preparation for CIC-IDS2017 and compatible
+datasets:
+1. Sorted, chunked CSV ingestion with incremental encoding detection and
+   source-file / original-label provenance tracking.
+2. Canonical 28-feature reconstruction using ``data_pipeline.FeatureEngineer``
+   without altering schema version/hash or inventing unsupported features.
+3. Label normalization with explicit ``UNKNOWN`` preservation (saved to
+   ``unknown_ood.npz``, never mapped to ``NORMAL`` or mixed into supervised splits).
+4. Deterministic contradictory-duplicate detection/resolution and exact
+   28-feature deduplication before splitting.
+5. Chronological within-file, within-class splitting with temporal embargo and
+   post-split exact-duplicate leakage verification.
+6. Train-only fitting of ``FlowPreprocessor``, ``DataQualityMonitor``, and
+   ``OODReferenceStats``, exporting reproducible archives, manifests, config,
+   and stage-by-stage preparation diagnostics.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal, Sequence
+
+import numpy as np
+import pandas as pd
+
+from data_pipeline._schema_bridge import (
+    CANONICAL_CLASSES,
+    CANONICAL_FEATURE_NAMES,
+    CANONICAL_SCHEMA_HASH,
+    SCHEMA_VERSION,
+)
+from data_pipeline.config import (
+    FeatureEngineeringConfig,
+    IngestionConfig,
+    LabelMappingConfig,
+    MonitoringConfig,
+    OODConfig,
+    PreprocessingConfig,
+)
+from data_pipeline.data_validation import validate_canonical_matrix
+from data_pipeline.dataset_registry import DatasetSpec, resolve_dataset_spec
+from data_pipeline.distribution_monitor import DataQualityMonitor
+from data_pipeline.feature_engineering import FeatureEngineer, timestamps_to_epoch_seconds
+from data_pipeline.ingestion import CSVIngestionEngine, _detect_encoding, _resolve_input_files
+from data_pipeline.label_mapping import INVALID_LABEL, UNKNOWN_LABEL, LabelNormalizer
+from data_pipeline.ood_reference import build_ood_reference
+from data_pipeline.preprocessing import FlowPreprocessor
+from training.split_manager import LeakageAuditReport, audit_cross_split_leakage
+
+PREPARATION_SOFTWARE_VERSION = "2.0.0-takeover-1"
+
+ContradictionPolicy = Literal["drop_all", "majority_vote_or_drop"]
+SplitStrategyName = Literal["within_file_class_chronological_with_embargo"]
+
+# Features that CICFlowMeter / CSV profiles reconstruct rather than read verbatim
+_RECONSTRUCTED_FEATURES: frozenset[str] = frozenset(
+    {
+        "flow_bytes_per_sec",
+        "flow_packets_per_sec",
+        "syn_flag_ratio",
+        "ack_flag_ratio",
+        "fin_flag_ratio",
+        "rst_flag_ratio",
+        "psh_flag_ratio",
+        "down_up_ratio",
+        "dst_port_bucket",
+        "is_tcp",
+        "is_udp",
+        "is_icmp",
+        "src_unique_dst_ports_window",
+    }
+)
+
+
+@dataclass(frozen=True)
+class DatasetPreparationConfig:
+    """Versioned configuration for reproducible dataset preparation."""
+
+    dataset_identity: str = "cic_ids2017"
+    dataset_profile: str = "auto"
+    chunk_size: int = 50_000
+    max_rows: int | None = None
+    contradiction_policy: ContradictionPolicy = "drop_all"
+    deduplicate_exact_features: bool = True
+    split_strategy: SplitStrategyName = "within_file_class_chronological_with_embargo"
+    train_ratio: float = 0.70
+    val_ratio: float = 0.15
+    test_ratio: float = 0.15
+    embargo_rows: int = 5
+    embargo_seconds: float = 0.0
+    random_seed: int = 42
+    scaling_strategy: Literal["none", "standard", "robust", "minmax"] = "none"
+    unsupported_window_policy: Literal["mark_unsupported", "reject", "impute_constant_1"] = "mark_unsupported"
+    window_seconds: float = 60.0
+
+    def __post_init__(self) -> None:
+        total = self.train_ratio + self.val_ratio + self.test_ratio
+        if self.train_ratio <= 0.0 or self.val_ratio <= 0.0 or self.test_ratio <= 0.0:
+            raise ValueError("train_ratio, val_ratio, and test_ratio must all be > 0.")
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(f"Split ratios must sum to 1.0, got {total:.6f}.")
+        if self.embargo_rows < 0 or self.embargo_seconds < 0.0:
+            raise ValueError("embargo_rows and embargo_seconds must be non-negative.")
+        if self.contradiction_policy not in ("drop_all", "majority_vote_or_drop"):
+            raise ValueError(f"Unsupported contradiction_policy: {self.contradiction_policy!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def save_json(self, path: str | Path) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DatasetPreparationConfig":
+        valid_fields = {f_name for f_name in cls.__dataclass_fields__}
+        filtered = {k: v for k, v in data.items() if k in valid_fields}
+        return cls(**filtered)
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> "DatasetPreparationConfig":
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_dict(payload)
+
+
+@dataclass(frozen=True)
+class PreparationArtifacts:
+    """Paths and diagnostics generated by ``ReproducibleDatasetPreparer``."""
+
+    output_dir: str
+    dataset_identity: str
+    dataset_profile: str
+    schema_version: str
+    schema_hash: str
+    byte_semantics: str
+    train_npz_path: str
+    val_npz_path: str
+    test_npz_path: str
+    unknown_ood_npz_path: str | None
+    manifest_path: str
+    report_path: str
+    config_path: str
+    preprocessor_path: str
+    reference_dist_path: str
+    ood_stats_path: str
+    split_sizes: dict[str, int]
+    unknown_ood_count: int
+    row_funnel: dict[str, Any]
+    leakage_audit: dict[str, Any]
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _row_keys_for_matrix(X: np.ndarray) -> list[bytes]:
+    """Build exact canonical float64 row-byte signatures for deterministic deduplication."""
+    arr = np.ascontiguousarray(X, dtype=np.float64)
+    # Normalize -0.0 to +0.0 so numerically identical vectors share one signature.
+    arr = np.where(arr == 0.0, 0.0, arr)
+    return [row.tobytes() for row in arr]
+
+
+def _deduplicate_canonical_rows(
+    X: np.ndarray,
+    labels: np.ndarray,
+    source_files: np.ndarray,
+    original_labels: np.ndarray,
+    timestamps_sec: np.ndarray,
+    policy: ContradictionPolicy,
+    deduplicate_exact: bool,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Detect contradictory duplicate vectors and remove duplicates deterministically.
+
+    Rows are grouped by exact 28-feature canonical float64 vector bytes. Groups with
+    conflicting normalized labels are resolved using ``policy``. Consistent duplicate
+    groups retain only the earliest deterministic index when ``deduplicate_exact=True``.
+    """
+    n = len(X)
+    row_keys = _row_keys_for_matrix(X)
+    grouped: dict[bytes, list[int]] = defaultdict(list)
+    for idx, key in enumerate(row_keys):
+        grouped[key].append(idx)
+
+    keep_indices: list[int] = []
+    override_labels: dict[int, str] = {}
+    contradictory_groups = 0
+    contradictory_rows_removed = 0
+    contradictory_examples: list[dict[str, Any]] = []
+    exact_duplicate_rows_removed = 0
+
+    for _, indices in grouped.items():
+        if len(indices) == 1:
+            keep_indices.append(indices[0])
+            continue
+
+        # Sort deterministically by (source_file, timestamp_or_inf, original_row_index)
+        sorted_indices = sorted(
+            indices,
+            key=lambda i: (
+                str(source_files[i]),
+                float(timestamps_sec[i]) if np.isfinite(timestamps_sec[i]) else float("inf"),
+                i,
+            ),
+        )
+        lbl_counts = Counter(str(labels[i]) for i in sorted_indices)
+
+        if len(lbl_counts) > 1:
+            contradictory_groups += 1
+            if len(contradictory_examples) < 10:
+                contradictory_examples.append(
+                    {
+                        "label_counts": dict(lbl_counts),
+                        "source_files": sorted({str(source_files[i]) for i in sorted_indices}),
+                        "group_size": len(sorted_indices),
+                    }
+                )
+            if policy == "drop_all":
+                contradictory_rows_removed += len(sorted_indices)
+                continue
+
+            # majority_vote_or_drop: resolve only when strict majority exists
+            ranked = lbl_counts.most_common()
+            if len(ranked) >= 2 and ranked[0][1] == ranked[1][1]:
+                contradictory_rows_removed += len(sorted_indices)
+                continue
+            winner_label = ranked[0][0]
+            chosen_idx = next(i for i in sorted_indices if str(labels[i]) == winner_label)
+            override_labels[chosen_idx] = winner_label
+            keep_indices.append(chosen_idx)
+            contradictory_rows_removed += len(sorted_indices) - 1
+            continue
+
+        # Consistent duplicate group
+        if deduplicate_exact:
+            keep_indices.append(sorted_indices[0])
+            exact_duplicate_rows_removed += len(sorted_indices) - 1
+        else:
+            keep_indices.extend(sorted_indices)
+
+    keep_indices_arr = np.asarray(sorted(keep_indices), dtype=np.int64)
+    for idx, new_lbl in override_labels.items():
+        labels[idx] = new_lbl
+
+    stats = {
+        "policy": policy,
+        "deduplicate_exact_features": deduplicate_exact,
+        "unique_feature_groups": len(grouped),
+        "contradictory_duplicate_groups": contradictory_groups,
+        "contradictory_duplicate_rows_removed": contradictory_rows_removed,
+        "exact_duplicate_rows_removed": exact_duplicate_rows_removed,
+        "rows_after_deduplication": int(len(keep_indices_arr)),
+        "contradictory_examples": contradictory_examples,
+    }
+    return keep_indices_arr, stats
+
+
+def _split_within_file_class_chronological(
+    labels: np.ndarray,
+    source_files: np.ndarray,
+    timestamps_sec: np.ndarray,
+    cfg: DatasetPreparationConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any], list[str]]:
+    """Chronological within-(source_file, normalized_label) split with row & time embargo."""
+    train_idx: list[int] = []
+    val_idx: list[int] = []
+    test_idx: list[int] = []
+    embargo_idx: list[int] = []
+    warnings: list[str] = []
+    per_stratum: list[dict[str, Any]] = []
+
+    strata: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for idx in range(len(labels)):
+        strata[(str(source_files[idx]), str(labels[idx]))].append(idx)
+
+    for (src_file, cls_name) in sorted(strata.keys()):
+        raw_members = strata[(src_file, cls_name)]
+        # Preserve chronological timestamp ordering when valid; fall back deterministically to row order
+        ordered = sorted(
+            raw_members,
+            key=lambda i: (
+                0 if np.isfinite(timestamps_sec[i]) else 1,
+                float(timestamps_sec[i]) if np.isfinite(timestamps_sec[i]) else 0.0,
+                i,
+            ),
+        )
+        m = len(ordered)
+        if m == 1:
+            train_idx.extend(ordered)
+            warnings.append(
+                f"Stratum ({src_file}, {cls_name}) has only 1 unique row; assigned to train only (absent from val/test)."
+            )
+            per_stratum.append({"source_file": src_file, "class": cls_name, "total": 1, "train": 1, "val": 0, "test": 0, "embargo": 0})
+            continue
+        if m == 2:
+            # No embargo possible with 2 rows; assign chronologically to train and val
+            train_idx.append(ordered[0])
+            val_idx.append(ordered[1])
+            warnings.append(
+                f"Stratum ({src_file}, {cls_name}) has only 2 unique rows; assigned to train & val (absent from test)."
+            )
+            per_stratum.append({"source_file": src_file, "class": cls_name, "total": 2, "train": 1, "val": 1, "test": 0, "embargo": 0})
+            continue
+
+        # Target raw cut points before applying embargo
+        n_train = max(1, int(round(m * cfg.train_ratio)))
+        n_val = max(1, int(round(m * cfg.val_ratio)))
+        n_test = m - n_train - n_val
+        if n_test < 1:
+            n_test = 1
+            if n_train > 1:
+                n_train -= 1
+            else:
+                n_val = max(1, n_val - 1)
+
+        tr_slice = ordered[:n_train]
+        va_candidate = ordered[n_train : n_train + n_val]
+        te_candidate = ordered[n_train + n_val :]
+
+        # Apply row + time embargo between train -> val and val -> test without emptying splits on medium strata
+        emb1: list[int] = []
+        va_kept: list[int] = []
+        tr_end_ts = timestamps_sec[tr_slice[-1]]
+        for pos, idx in enumerate(va_candidate):
+            row_gap_drop = pos < cfg.embargo_rows and len(va_candidate) > cfg.embargo_rows
+            time_gap_drop = (
+                cfg.embargo_seconds > 0.0
+                and np.isfinite(tr_end_ts)
+                and np.isfinite(timestamps_sec[idx])
+                and (timestamps_sec[idx] - tr_end_ts) < cfg.embargo_seconds
+            )
+            if row_gap_drop or time_gap_drop:
+                emb1.append(idx)
+            else:
+                va_kept.append(idx)
+
+        if not va_kept and va_candidate:
+            # Ensure chronological order is preserved; warn if stratum was too small for full embargo
+            va_kept.append(va_candidate[-1])
+            emb1 = va_candidate[:-1]
+            warnings.append(
+                f"Stratum ({src_file}, {cls_name}) retained last val sample because embargo exhausted val slice."
+            )
+
+        emb2: list[int] = []
+        te_kept: list[int] = []
+        va_end_ts = timestamps_sec[va_kept[-1]] if va_kept else tr_end_ts
+        for pos, idx in enumerate(te_candidate):
+            row_gap_drop = pos < cfg.embargo_rows and len(te_candidate) > cfg.embargo_rows
+            time_gap_drop = (
+                cfg.embargo_seconds > 0.0
+                and np.isfinite(va_end_ts)
+                and np.isfinite(timestamps_sec[idx])
+                and (timestamps_sec[idx] - va_end_ts) < cfg.embargo_seconds
+            )
+            if row_gap_drop or time_gap_drop:
+                emb2.append(idx)
+            else:
+                te_kept.append(idx)
+
+        if not te_kept and te_candidate:
+            te_kept.append(te_candidate[-1])
+            emb2 = te_candidate[:-1]
+            warnings.append(
+                f"Stratum ({src_file}, {cls_name}) retained last test sample because embargo exhausted test slice."
+            )
+
+        train_idx.extend(tr_slice)
+        val_idx.extend(va_kept)
+        test_idx.extend(te_kept)
+        embargo_idx.extend(emb1)
+        embargo_idx.extend(emb2)
+        per_stratum.append(
+            {
+                "source_file": src_file,
+                "class": cls_name,
+                "total": m,
+                "train": len(tr_slice),
+                "val": len(va_kept),
+                "test": len(te_kept),
+                "embargo": len(emb1) + len(emb2),
+            }
+        )
+
+    tr_arr = np.asarray(sorted(train_idx), dtype=np.int64)
+    va_arr = np.asarray(sorted(val_idx), dtype=np.int64)
+    te_arr = np.asarray(sorted(test_idx), dtype=np.int64)
+    emb_arr = np.asarray(sorted(embargo_idx), dtype=np.int64)
+
+    split_meta = {
+        "strategy": cfg.split_strategy,
+        "embargo_rows": cfg.embargo_rows,
+        "embargo_seconds": cfg.embargo_seconds,
+        "per_stratum_counts": per_stratum,
+    }
+    return tr_arr, va_arr, te_arr, emb_arr, split_meta, warnings
+
+
+def _save_split_npz(
+    path: Path,
+    X: np.ndarray,
+    y_labels: np.ndarray,
+    *,
+    is_unknown_ood: bool = False,
+    original_labels: np.ndarray | None = None,
+    source_files: np.ndarray | None = None,
+) -> Path:
+    class_to_id = {c: i for i, c in enumerate(CANONICAL_CLASSES)}
+    y_ids = (
+        np.full(len(y_labels), -1, dtype=np.int64)
+        if is_unknown_ood
+        else np.asarray([class_to_id[str(lbl)] for lbl in y_labels], dtype=np.int64)
+    )
+    payload: dict[str, Any] = {
+        "X": np.ascontiguousarray(X, dtype=np.float64),
+        "y_label": np.asarray(y_labels, dtype=str),
+        "y_id": y_ids,
+        "feature_names": np.asarray(CANONICAL_FEATURE_NAMES, dtype=str),
+        "schema_version": np.asarray([SCHEMA_VERSION], dtype=str),
+        "schema_hash": np.asarray([CANONICAL_SCHEMA_HASH], dtype=str),
+    }
+    if original_labels is not None:
+        payload["original_label"] = np.asarray(original_labels, dtype=str)
+    if source_files is not None:
+        payload["source_file"] = np.asarray(source_files, dtype=str)
+    np.savez_compressed(path, **payload)
+    return path
+
+
+class ReproducibleDatasetPreparer:
+    """Executes deterministic, leak-free dataset preparation and exports verified ML artifacts."""
+
+    def __init__(self, config: DatasetPreparationConfig | None = None) -> None:
+        self.config = config or DatasetPreparationConfig()
+
+    def prepare(
+        self,
+        input_paths: str | Path | Sequence[str | Path],
+        output_dir: str | Path,
+        *,
+        is_synthetic_fixture: bool = False,
+    ) -> PreparationArtifacts:
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg = self.config
+        warnings: list[str] = []
+
+        # 1. Deterministic file discovery + encoding inspection + chunked ingestion
+        resolved_files = _resolve_input_files(input_paths)
+        ing_cfg = IngestionConfig(
+            chunk_size=cfg.chunk_size,
+            max_rows=cfg.max_rows,
+            drop_duplicates=False,  # Handled explicitly on canonical 28-feature vectors below
+            preserve_original_label=True,
+        )
+        file_encodings = {
+            f.name: _detect_encoding(f, ing_cfg.encodings)
+            for f in resolved_files
+        }
+        ingester = CSVIngestionEngine(dataset_profile=cfg.dataset_profile, config=ing_cfg)
+        df_raw, ing_report, spec = ingester.ingest(resolved_files)
+        warnings.extend(ing_report.warnings)
+        if df_raw.empty:
+            raise ValueError(
+                f"Zero usable rows ingested from {[f.name for f in resolved_files]}. Warnings: {ing_report.warnings}"
+            )
+
+        # 2. Label normalization preserving unknown attacks as UNKNOWN (never NORMAL)
+        normalizer = LabelNormalizer(
+            dataset_profile=spec.name,
+            unknown_label_policy="mark_unknown",
+        )
+        raw_labels = (
+            df_raw["original_label"].tolist()
+            if "original_label" in df_raw.columns
+            else df_raw["label"].tolist()
+        )
+        norm_labels, _, lbl_report = normalizer.normalize_sequence(raw_labels)
+        warnings.extend(lbl_report.warnings)
+
+        # Drop rows with invalid/missing labels first
+        valid_lbl_mask = np.asarray([lbl != INVALID_LABEL for lbl in norm_labels], dtype=bool)
+        invalid_label_removed = int(np.sum(~valid_lbl_mask))
+        df_raw = df_raw.loc[valid_lbl_mask].reset_index(drop=True)
+        norm_arr = np.asarray([lbl for lbl, keep in zip(norm_labels, valid_lbl_mask) if keep], dtype=object)
+
+        # 3. Canonical 28-feature reconstruction without modifying schema/hash
+        fe_cfg = FeatureEngineeringConfig(
+            window_seconds=cfg.window_seconds,
+            unsupported_window_policy=cfg.unsupported_window_policy,
+        )
+        engineer = FeatureEngineer(config=fe_cfg)
+        df_feat, feat_report = engineer.transform_dataset_frame(df_raw, spec)
+        warnings.extend(feat_report.warnings)
+
+        X_all = df_feat.loc[:, list(CANONICAL_FEATURE_NAMES)].to_numpy(dtype=np.float64)
+        orig_lbl_arr = (
+            df_raw["original_label"].astype(str).to_numpy()
+            if "original_label" in df_raw.columns
+            else norm_arr.astype(str)
+        )
+        src_file_arr = (
+            df_raw["source_file"].astype(str).to_numpy()
+            if "source_file" in df_raw.columns
+            else np.full(len(df_raw), resolved_files[0].name, dtype=object)
+        )
+        ts_sec_arr = (
+            timestamps_to_epoch_seconds(df_feat["timestamp_utc"])
+            if "timestamp_utc" in df_feat.columns
+            else np.full(len(df_feat), np.nan, dtype=np.float64)
+        )
+
+        # Validate stateless per-row structural validity (NaN, Inf, physical bounds) BEFORE deduplication
+        prep_cfg = PreprocessingConfig(
+            missing_policy="reject",
+            inf_policy="reject",
+            bound_violation_policy="reject",
+            scaling_strategy=cfg.scaling_strategy,
+        )
+        stateless_cleaner = FlowPreprocessor(config=prep_cfg, feature_config=fe_cfg)
+        stateless_cleaner.fit(X_all)
+        X_clean_all, clean_kept_mask, clean_report = stateless_cleaner.transform_matrix(X_all)
+        invalid_feature_rows_removed = int(np.sum(~clean_kept_mask))
+
+        norm_clean = norm_arr[clean_kept_mask]
+        orig_clean = orig_lbl_arr[clean_kept_mask]
+        src_clean = src_file_arr[clean_kept_mask]
+        ts_clean = ts_sec_arr[clean_kept_mask]
+        protos_clean = (
+            df_feat["protocol"].astype(str).to_numpy()[clean_kept_mask]
+            if "protocol" in df_feat.columns
+            else None
+        )
+
+        # 4. Separate UNKNOWN/OOD labels BEFORE supervised deduplication & splitting
+        unknown_mask = np.asarray([str(lbl) == UNKNOWN_LABEL for lbl in norm_clean], dtype=bool)
+        sup_mask = ~unknown_mask
+
+        X_unknown = X_clean_all[unknown_mask]
+        y_unknown = norm_clean[unknown_mask].astype(str)
+        orig_unknown = orig_clean[unknown_mask]
+        src_unknown = src_clean[unknown_mask]
+
+        X_sup = X_clean_all[sup_mask]
+        y_sup = norm_clean[sup_mask].astype(object)
+        orig_sup = orig_clean[sup_mask]
+        src_sup = src_clean[sup_mask]
+        ts_sup = ts_clean[sup_mask]
+        protos_sup = protos_clean[sup_mask] if protos_clean is not None else None
+
+        if len(X_sup) < 3:
+            raise ValueError(f"Insufficient valid supervised rows ({len(X_sup)}) to prepare train/val/test splits.")
+
+        # Verify canonical matrix integrity on supervised rows
+        pre_split_val = validate_canonical_matrix(X_sup, check_structural=True)
+
+        # 5. Deterministic contradictory duplicate & exact duplicate handling
+        dedup_idx, dedup_stats = _deduplicate_canonical_rows(
+            X=X_sup,
+            labels=y_sup,
+            source_files=src_sup,
+            original_labels=orig_sup,
+            timestamps_sec=ts_sup,
+            policy=cfg.contradiction_policy,
+            deduplicate_exact=cfg.deduplicate_exact_features,
+        )
+        X_dedup = X_sup[dedup_idx]
+        y_dedup = y_sup[dedup_idx].astype(str)
+        orig_dedup = orig_sup[dedup_idx]
+        src_dedup = src_sup[dedup_idx]
+        ts_dedup = ts_sup[dedup_idx]
+        protos_dedup = protos_sup[dedup_idx] if protos_sup is not None else None
+
+        # 6. Chronological within-file, within-class split with embargo
+        tr_idx, va_idx, te_idx, emb_idx, split_meta, split_warnings = _split_within_file_class_chronological(
+            labels=y_dedup,
+            source_files=src_dedup,
+            timestamps_sec=ts_dedup,
+            cfg=cfg,
+        )
+        warnings.extend(split_warnings)
+
+        # 7. Fit FlowPreprocessor STRICTLY on train split, then transform val/test/unknown
+        train_preprocessor = FlowPreprocessor(config=prep_cfg, feature_config=fe_cfg)
+        train_preprocessor.fit(X_dedup[tr_idx])
+        X_train, tr_kept, tr_prep_report = train_preprocessor.transform_matrix(X_dedup[tr_idx])
+        y_train = y_dedup[tr_idx][tr_kept]
+        orig_train = orig_dedup[tr_idx][tr_kept]
+        src_train = src_dedup[tr_idx][tr_kept]
+
+        X_val, va_kept, va_prep_report = train_preprocessor.transform_matrix(X_dedup[va_idx])
+        y_val = y_dedup[va_idx][va_kept]
+        orig_val = orig_dedup[va_idx][va_kept]
+        src_val = src_dedup[va_idx][va_kept]
+
+        X_test, te_kept, te_prep_report = train_preprocessor.transform_matrix(X_dedup[te_idx])
+        y_test = y_dedup[te_idx][te_kept]
+        orig_test = orig_dedup[te_idx][te_kept]
+        src_test = src_dedup[te_idx][te_kept]
+
+        if len(X_unknown) > 0:
+            X_unknown_proc, unk_kept, _ = train_preprocessor.transform_matrix(X_unknown)
+            y_unknown = y_unknown[unk_kept]
+            orig_unknown = orig_unknown[unk_kept]
+            src_unknown = src_unknown[unk_kept]
+        else:
+            X_unknown_proc = X_unknown
+
+        # 8. Post-split exact-feature leakage audit gate
+        leakage_report: LeakageAuditReport = audit_cross_split_leakage(
+            X_train=X_train,
+            X_val=X_val,
+            X_test=X_test,
+            train_indices=tr_idx.tolist(),
+            val_indices=va_idx.tolist(),
+            test_indices=te_idx.tolist(),
+        )
+        has_leakage = (
+            not leakage_report.is_index_disjoint
+            or leakage_report.train_val_feature_duplicates > 0
+            or leakage_report.train_test_feature_duplicates > 0
+            or leakage_report.val_test_feature_duplicates > 0
+        )
+        if has_leakage:
+            raise RuntimeError(
+                f"ReproducibleDatasetPreparer detected cross-split leakage: {leakage_report.to_dict()}"
+            )
+
+        # 9. Export split archives + preprocessor + OOD/monitoring artifacts
+        tr_path = _save_split_npz(
+            out_dir / "train.npz", X_train, y_train, original_labels=orig_train, source_files=src_train
+        )
+        va_path = _save_split_npz(
+            out_dir / "val.npz", X_val, y_val, original_labels=orig_val, source_files=src_val
+        )
+        te_path = _save_split_npz(
+            out_dir / "test.npz", X_test, y_test, original_labels=orig_test, source_files=src_test
+        )
+
+        unknown_ood_path: Path | None = None
+        if len(X_unknown_proc) > 0:
+            unknown_ood_path = _save_split_npz(
+                out_dir / "unknown_ood.npz",
+                X_unknown_proc,
+                y_unknown,
+                is_unknown_ood=True,
+                original_labels=orig_unknown,
+                source_files=src_unknown,
+            )
+
+        prep_path = train_preprocessor.save(out_dir / "preprocessor_bundle.json")
+
+        monitor = DataQualityMonitor(config=MonitoringConfig())
+        tr_protos = protos_dedup[tr_idx][tr_kept].tolist() if protos_dedup is not None else None
+        ref_dist = monitor.fit_reference(X_train, protocols=tr_protos, dataset_source=spec.name)
+        ref_path = ref_dist.save(out_dir / "reference_distribution.json")
+
+        ood_artifact = build_ood_reference(
+            X_train=X_train,
+            labels_train=y_train.tolist() if len(y_train) > 0 else None,
+            config=OODConfig(),
+            dataset_source=spec.name,
+            byte_semantics=spec.byte_semantics,
+        )
+        ood_path, _ = ood_artifact.save(out_dir)
+
+        def _class_dist(arr: np.ndarray) -> dict[str, int]:
+            c = Counter(str(x) for x in arr)
+            return {cls_name: int(c.get(cls_name, 0)) for cls_name in CANONICAL_CLASSES}
+
+        missing_by_split = {
+            split_name: [cls_name for cls_name in CANONICAL_CLASSES if dist[cls_name] == 0]
+            for split_name, dist in (
+                ("train", _class_dist(y_train)),
+                ("val", _class_dist(y_val)),
+                ("test", _class_dist(y_test)),
+            )
+        }
+
+        feature_compatibility = {
+            feat: (
+                "unsupported"
+                if feat in feat_report.unsupported_features
+                else ("reconstructed" if feat in _RECONSTRUCTED_FEATURES else "directly_available")
+            )
+            for feat in CANONICAL_FEATURE_NAMES
+        }
+
+        row_funnel = {
+            "raw_rows_ingested": int(ing_report.total_rows),
+            "rejected_during_ingestion": int(ing_report.rejected_rows),
+            "invalid_label_rows_removed": invalid_label_removed,
+            "invalid_feature_rows_removed": invalid_feature_rows_removed,
+            "unknown_ood_rows_separated": int(len(X_unknown_proc)),
+            "supervised_rows_before_dedup": int(len(X_sup)),
+            "contradictory_duplicate_groups": int(dedup_stats["contradictory_duplicate_groups"]),
+            "contradictory_duplicate_rows_removed": int(dedup_stats["contradictory_duplicate_rows_removed"]),
+            "exact_duplicate_rows_removed": int(dedup_stats["exact_duplicate_rows_removed"]),
+            "unique_supervised_rows_remaining": int(len(X_dedup)),
+            "dropped_embargo_rows": int(len(emb_idx)),
+            "split_rows": {
+                "train": int(len(X_train)),
+                "val": int(len(X_val)),
+                "test": int(len(X_test)),
+            },
+        }
+
+        cfg_path = cfg.save_json(out_dir / "preparation_config.json")
+
+        manifest = {
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "preparation_software_version": PREPARATION_SOFTWARE_VERSION,
+            "is_synthetic_fixture": is_synthetic_fixture,
+            "schema_version": SCHEMA_VERSION,
+            "schema_hash": CANONICAL_SCHEMA_HASH,
+            "canonical_feature_names": list(CANONICAL_FEATURE_NAMES),
+            "canonical_classes": list(CANONICAL_CLASSES),
+            "dataset_identity": cfg.dataset_identity,
+            "dataset_profile": spec.name,
+            "source_files": [
+                {"filename": f.name, "encoding": file_encodings.get(f.name)}
+                for f in resolved_files
+            ],
+            "row_counts": row_funnel,
+            "label_distribution": {
+                "train": _class_dist(y_train),
+                "val": _class_dist(y_val),
+                "test": _class_dist(y_test),
+                "unknown_ood_original_labels": dict(Counter(str(x) for x in orig_unknown)),
+            },
+            "missing_classes_by_split": missing_by_split,
+            "deduplication_statistics": dedup_stats,
+            "split_strategy": cfg.split_strategy,
+            "split_configuration": {
+                "train_ratio": cfg.train_ratio,
+                "val_ratio": cfg.val_ratio,
+                "test_ratio": cfg.test_ratio,
+                "random_seed": cfg.random_seed,
+            },
+            "embargo_configuration": {
+                "embargo_rows": cfg.embargo_rows,
+                "embargo_seconds": cfg.embargo_seconds,
+            },
+            "byte_semantics": spec.byte_semantics,
+            "feature_compatibility": feature_compatibility,
+            "feature_compatibility_notes": list(spec.notes),
+            "warnings": warnings,
+        }
+        manifest_path = out_dir / "dataset_manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        report = {
+            "generated_at_utc": manifest["generated_at_utc"],
+            "preparation_software_version": PREPARATION_SOFTWARE_VERSION,
+            "dataset_identity": cfg.dataset_identity,
+            "dataset_profile": spec.name,
+            "is_synthetic_fixture": is_synthetic_fixture,
+            "real_data_note": (
+                "Generated from synthetic fixture inputs; does NOT constitute real CIC-IDS2017 validation."
+                if is_synthetic_fixture
+                else "Generated from supplied CSV input files."
+            ),
+            "ingestion_report": ing_report.to_dict(),
+            "label_report": lbl_report.to_dict(),
+            "feature_engineering_report": feat_report.to_dict(),
+            "stateless_cleaning_report": clean_report.to_dict(),
+            "pre_split_validation": pre_split_val.to_dict(),
+            "deduplication_report": dedup_stats,
+            "split_report": split_meta,
+            "leakage_audit": leakage_report.to_dict(),
+            "preprocessing_reports": {
+                "train": tr_prep_report.to_dict(),
+                "val": va_prep_report.to_dict(),
+                "test": te_prep_report.to_dict(),
+            },
+            "row_funnel": row_funnel,
+            "warnings": warnings,
+        }
+        report_path = out_dir / "preparation_report.json"
+        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+        return PreparationArtifacts(
+            output_dir=str(out_dir),
+            dataset_identity=cfg.dataset_identity,
+            dataset_profile=spec.name,
+            schema_version=SCHEMA_VERSION,
+            schema_hash=CANONICAL_SCHEMA_HASH,
+            byte_semantics=spec.byte_semantics,
+            train_npz_path=str(tr_path),
+            val_npz_path=str(va_path),
+            test_npz_path=str(te_path),
+            unknown_ood_npz_path=str(unknown_ood_path) if unknown_ood_path else None,
+            manifest_path=str(manifest_path),
+            report_path=str(report_path),
+            config_path=str(cfg_path),
+            preprocessor_path=str(prep_path),
+            reference_dist_path=str(ref_path),
+            ood_stats_path=str(ood_path),
+            split_sizes={"train": int(len(X_train)), "val": int(len(X_val)), "test": int(len(X_test))},
+            unknown_ood_count=int(len(X_unknown_proc)),
+            row_funnel=row_funnel,
+            leakage_audit=leakage_report.to_dict(),
+            warnings=warnings,
+        )

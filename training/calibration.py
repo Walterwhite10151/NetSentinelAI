@@ -113,22 +113,115 @@ class CalibrationResult:
     is_multiclass: bool
     candidates: dict[str, dict[str, Any]] = field(default_factory=dict)
     selection_rationale: str = ""
+    is_calibrated: bool = True
+    calibration_applied: bool = True
+    fallback_used: bool = False
+    fallback_reason: str | None = None
+    min_class_support: int = 0
+    cv_folds_used: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "model_slot": self.model_slot,
             "selected_method": self.selected_method,
             "is_multiclass": self.is_multiclass,
+            "is_calibrated": self.is_calibrated,
+            "calibration_applied": self.calibration_applied,
+            "fallback_used": self.fallback_used,
+            "fallback_reason": self.fallback_reason,
+            "min_class_support": self.min_class_support,
+            "cv_folds_used": self.cv_folds_used,
             "candidates": self.candidates,
             "selection_rationale": self.selection_rationale,
         }
 
 
+def _validate_calibration_inputs(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    sample_weight: np.ndarray | None = None,
+    split_name: str = "train",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Validate 2D feature matrix, 1D target array, and optional 1D sample weights."""
+    X_arr = np.asarray(X)
+    y_arr = np.asarray(y)
+    if X_arr.ndim != 2:
+        raise ValueError(f"X_{split_name} must be a 2D array, got ndim={X_arr.ndim}.")
+    if y_arr.ndim != 1:
+        raise ValueError(f"y_{split_name} must be a 1D array, got ndim={y_arr.ndim}.")
+    if X_arr.shape[0] == 0 or y_arr.shape[0] == 0:
+        raise ValueError(f"{split_name} calibration inputs must not be empty.")
+    if X_arr.shape[1] == 0:
+        raise ValueError(f"X_{split_name} must have at least one feature column.")
+    if X_arr.shape[0] != y_arr.shape[0]:
+        raise ValueError(
+            f"X_{split_name} row count ({X_arr.shape[0]}) does not match "
+            f"y_{split_name} length ({y_arr.shape[0]})."
+        )
+    if np.issubdtype(X_arr.dtype, np.number) and not np.all(np.isfinite(X_arr)):
+        raise ValueError(f"X_{split_name} contains non-finite (NaN/Inf) values.")
+
+    sw_arr: np.ndarray | None = None
+    if sample_weight is not None:
+        sw_arr = np.asarray(sample_weight, dtype=np.float64)
+        if sw_arr.ndim != 1 or sw_arr.shape[0] != y_arr.shape[0]:
+            raise ValueError(
+                f"sample_weight for {split_name} must be 1D of length {y_arr.shape[0]}."
+            )
+        if not np.all(np.isfinite(sw_arr)) or np.any(sw_arr < 0):
+            raise ValueError(f"sample_weight for {split_name} must be finite and non-negative.")
+
+    return X_arr, y_arr, sw_arr
+
+
 def compute_safe_cv_folds(y_encoded: np.ndarray, requested_cv: int = 3) -> int:
-    """Determine a safe stratified CV fold count given the rarest class support."""
-    _, counts = np.unique(y_encoded, return_counts=True)
-    min_support = int(np.min(counts)) if counts.size > 0 else 2
-    return max(2, min(requested_cv, min_support))
+    """Return a stratified CV fold count strictly <= min class support, or <2 if unsupported.
+
+    Returns:
+        - ``0`` when fewer than 2 distinct classes exist (stratified CV impossible).
+        - ``1`` when at least 2 classes exist but the rarest class has only 1 sample.
+        - ``min(requested_cv, min_support)`` (>= 2) when stratified calibration CV is supported.
+    """
+    y_arr = np.asarray(y_encoded)
+    if y_arr.ndim != 1 or y_arr.size == 0:
+        raise ValueError("y_encoded must be a non-empty 1D array.")
+    if requested_cv < 2:
+        raise ValueError(f"requested_cv must be >= 2, got {requested_cv}.")
+
+    unique_classes, counts = np.unique(y_arr, return_counts=True)
+    if unique_classes.size < 2:
+        return 0
+    min_support = int(np.min(counts))
+    if min_support < 2:
+        return min_support
+    return min(int(requested_cv), min_support)
+
+
+def _attach_calibration_metadata(
+    estimator: Any,
+    *,
+    requested_method: str,
+    applied_method: str,
+    is_calibrated: bool,
+    fallback_used: bool,
+    fallback_reason: str | None,
+    n_classes: int,
+    min_class_support: int,
+    cv_folds_used: int,
+) -> None:
+    """Attach explicit calibration provenance metadata to the fitted estimator."""
+    estimator.netsentinel_calibration_info_ = {
+        "requested_method": requested_method,
+        "applied_method": applied_method,
+        "is_calibrated": is_calibrated,
+        "calibration_applied": is_calibrated,
+        "fallback_used": fallback_used,
+        "fallback_reason": fallback_reason,
+        "n_classes": n_classes,
+        "min_class_support": min_class_support,
+        "cv_folds_used": cv_folds_used,
+    }
 
 
 def fit_calibrated_classifier(
@@ -141,24 +234,105 @@ def fit_calibrated_classifier(
 ) -> Any:
     """Fit a classifier with optional post-hoc CalibratedClassifierCV on training data only.
 
+    Explicitly falls back to fitting the uncalibrated ``base_estimator`` when
+    fewer than 2 classes exist or any class has fewer than 2 samples (because
+    stratified calibration CV cannot run with ``min_support < 2``). Whenever
+    calibration is skipped or falls back, ``estimator.netsentinel_calibration_info_``
+    records ``is_calibrated=False`` and ``calibration_applied=False``.
+
     Note: Using ``cv=int`` keeps ``cal_clf.estimator`` compatible with
     ``detection.model_manager.extract_tree_estimators`` and ``ShapExplainer``.
     """
+    if method not in ("none", "sigmoid", "isotonic"):
+        raise ValueError(
+            f"Unsupported calibration method: {method!r}. Use 'sigmoid', 'isotonic', or 'none'."
+        )
+
+    X_arr, y_arr, sw_arr = _validate_calibration_inputs(
+        X_train, y_train, sample_weight=sample_weight, split_name="train"
+    )
+    unique_classes, counts = np.unique(y_arr, return_counts=True)
+    n_classes = int(unique_classes.size)
+    min_support = int(np.min(counts))
+
     fit_kwargs: dict[str, Any] = {}
-    if sample_weight is not None:
-        fit_kwargs["sample_weight"] = sample_weight
+    if sw_arr is not None:
+        fit_kwargs["sample_weight"] = sw_arr
 
     if method == "none":
-        base_estimator.fit(X_train, y_train, **fit_kwargs)
+        base_estimator.fit(X_arr, y_arr, **fit_kwargs)
+        _attach_calibration_metadata(
+            base_estimator,
+            requested_method="none",
+            applied_method="none",
+            is_calibrated=False,
+            fallback_used=False,
+            fallback_reason=None,
+            n_classes=n_classes,
+            min_class_support=min_support,
+            cv_folds_used=0,
+        )
         return base_estimator
 
-    if method not in ("sigmoid", "isotonic"):
-        raise ValueError(f"Unsupported calibration method: {method!r}. Use 'sigmoid', 'isotonic', or 'none'.")
+    safe_cv = compute_safe_cv_folds(y_arr, requested_cv=cv)
+    if safe_cv < 2:
+        if n_classes < 2:
+            reason = (
+                f"Single-class training set (n_classes={n_classes}, min_support={min_support}); "
+                f"cannot fit '{method}' stratified calibration CV; returning uncalibrated base estimator."
+            )
+        else:
+            reason = (
+                f"Insufficient minority-class support (min_support={min_support} < 2 across {n_classes} classes); "
+                f"cannot fit '{method}' stratified calibration CV; returning uncalibrated base estimator."
+            )
+        base_estimator.fit(X_arr, y_arr, **fit_kwargs)
+        _attach_calibration_metadata(
+            base_estimator,
+            requested_method=method,
+            applied_method="none",
+            is_calibrated=False,
+            fallback_used=True,
+            fallback_reason=reason,
+            n_classes=n_classes,
+            min_class_support=min_support,
+            cv_folds_used=0,
+        )
+        return base_estimator
 
-    safe_cv = compute_safe_cv_folds(y_train, requested_cv=cv)
     calibrated = CalibratedClassifierCV(estimator=base_estimator, method=method, cv=safe_cv)
-    calibrated.fit(X_train, y_train, **fit_kwargs)
+    calibrated.fit(X_arr, y_arr, **fit_kwargs)
+    _attach_calibration_metadata(
+        calibrated,
+        requested_method=method,
+        applied_method=method,
+        is_calibrated=True,
+        fallback_used=False,
+        fallback_reason=None,
+        n_classes=n_classes,
+        min_class_support=min_support,
+        cv_folds_used=safe_cv,
+    )
     return calibrated
+
+
+def _extract_binary_positive_probs(model: Any, X_val: np.ndarray) -> np.ndarray:
+    """Extract positive-class probability cleanly, including single-class base estimators."""
+    probs_mat = np.asarray(model.predict_proba(X_val), dtype=np.float64)
+    if probs_mat.ndim != 2 or probs_mat.shape[1] == 0:
+        raise ValueError(f"Expected 2D predict_proba output, got shape {probs_mat.shape}.")
+    if probs_mat.shape[1] == 1:
+        classes = getattr(model, "classes_", None)
+        only_cls = int(classes[0]) if classes is not None and len(classes) > 0 else 0
+        raw_p = probs_mat[:, 0] if only_cls == 1 else (1.0 - probs_mat[:, 0])
+        return np.clip(raw_p, 0.0, 1.0)
+    classes = getattr(model, "classes_", None)
+    pos_idx = 1
+    if classes is not None:
+        pos_matches = np.where(np.asarray(classes) == 1)[0]
+        if pos_matches.size > 0:
+            pos_idx = int(pos_matches[0])
+    return np.clip(probs_mat[:, pos_idx], 0.0, 1.0)
 
 
 def _score_binary_calibration(
@@ -167,7 +341,7 @@ def _score_binary_calibration(
     y_val: np.ndarray,
     n_bins: int = 10,
 ) -> dict[str, Any]:
-    probs = np.clip(np.asarray(model.predict_proba(X_val)[:, 1], dtype=np.float64), 0.0, 1.0)
+    probs = _extract_binary_positive_probs(model, X_val)
     brier = float(brier_score_loss(y_val, probs))
     ece = compute_binary_ece(y_val, probs, n_bins=n_bins)
     return {
@@ -217,25 +391,80 @@ def evaluate_calibration_methods(
     prefer_calibrated: bool = True,
 ) -> tuple[Any, CalibrationResult]:
     """Fit and compare calibration methods on validation data (lowest Brier score, tie-break ECE)."""
+    if not methods:
+        raise ValueError("methods sequence must contain at least one calibration option.")
+
+    X_tr, y_tr, sw_tr = _validate_calibration_inputs(
+        X_train, y_train, sample_weight=sample_weight, split_name="train"
+    )
+    X_va, y_va, _ = _validate_calibration_inputs(X_val, y_val, split_name="val")
+
+    _, counts = np.unique(y_tr, return_counts=True)
+    min_support = int(np.min(counts))
+    effective_cv = cv if cv >= 2 else compute_safe_cv_folds(y_tr, requested_cv=3)
+    if effective_cv < 2:
+        effective_cv = compute_safe_cv_folds(y_tr, requested_cv=3)
+    can_calibrate = min_support >= 2 and np.unique(y_tr).size >= 2 and effective_cv >= 2
+
     fitted_models: dict[str, Any] = {}
     metrics_by_method: dict[str, dict[str, Any]] = {}
+    ordered_methods = (
+        [m for m in methods if m != "none"] + [m for m in methods if m == "none"]
+        if not can_calibrate
+        else list(methods)
+    )
 
-    for method in methods:
+    for method in ordered_methods:
         # Guard isotonic against tiny training sets where overfitting is severe.
-        if method == "isotonic" and len(y_train) < 500:
+        if method == "isotonic" and len(y_tr) < 500:
             continue
+        # When calibration cannot run, avoid redundant uncalibrated fits or overwriting fallback provenance.
+        if not can_calibrate and "none" in fitted_models:
+            continue
+
         est = estimator_builder()
         model = fit_calibrated_classifier(
-            est, X_train, y_train, method=method, cv=cv, sample_weight=sample_weight
+            est,
+            X_tr,
+            y_tr,
+            method=method,
+            cv=max(2, effective_cv) if can_calibrate else 2,
+            sample_weight=sw_tr,
         )
-        fitted_models[method] = model
+        cal_info = getattr(model, "netsentinel_calibration_info_", {})
         if is_multiclass:
             assert model_class_names is not None and y_val_canonical_ids is not None
-            metrics_by_method[method] = _score_multiclass_calibration(
-                model, X_val, y_val_canonical_ids, model_class_names, n_bins=n_bins
+            score_dict = _score_multiclass_calibration(
+                model, X_va, y_val_canonical_ids, model_class_names, n_bins=n_bins
             )
         else:
-            metrics_by_method[method] = _score_binary_calibration(model, X_val, y_val, n_bins=n_bins)
+            score_dict = _score_binary_calibration(model, X_va, y_va, n_bins=n_bins)
+
+        score_dict["applied_method"] = cal_info.get("applied_method", method)
+        score_dict["is_calibrated"] = bool(cal_info.get("is_calibrated", method != "none"))
+        score_dict["fallback_used"] = bool(cal_info.get("fallback_used", False))
+        if cal_info.get("fallback_reason"):
+            score_dict["fallback_reason"] = cal_info["fallback_reason"]
+
+        storage_key = "none" if cal_info.get("fallback_used", False) else method
+        fitted_models[storage_key] = model
+        metrics_by_method[storage_key] = score_dict
+
+    if not fitted_models:
+        est = estimator_builder()
+        model = fit_calibrated_classifier(
+            est, X_tr, y_tr, method="none", cv=2, sample_weight=sw_tr
+        )
+        score_dict = (
+            _score_multiclass_calibration(
+                model, X_va, y_val_canonical_ids, model_class_names, n_bins=n_bins
+            )
+            if is_multiclass and model_class_names is not None and y_val_canonical_ids is not None
+            else _score_binary_calibration(model, X_va, y_va, n_bins=n_bins)
+        )
+        score_dict.update(getattr(model, "netsentinel_calibration_info_", {}))
+        fitted_models["none"] = model
+        metrics_by_method["none"] = score_dict
 
     # Pick lowest Brier score (tie-break by ECE). If prefer_calibrated, only choose 'none' if significantly better.
     ranked = sorted(
@@ -244,22 +473,44 @@ def evaluate_calibration_methods(
     )
     best_method = ranked[0][0]
     if prefer_calibrated and best_method == "none":
-        cal_only = [m for m, _ in ranked if m != "none"]
+        cal_only = [m for m, info in ranked if m != "none" and info.get("is_calibrated", True)]
         if cal_only:
             best_cal = cal_only[0]
             delta = metrics_by_method[best_cal]["brier_score"] - metrics_by_method["none"]["brier_score"]
             if delta <= 0.005:
                 best_method = best_cal
 
-    rationale = (
-        f"Selected '{best_method}' on validation split "
-        f"(Brier={metrics_by_method[best_method]['brier_score']:.6f}, "
-        f"ECE={metrics_by_method[best_method]['ece']:.6f})."
-    )
-    return fitted_models[best_method], CalibrationResult(
+    selected_model = fitted_models[best_method]
+    selected_info = getattr(selected_model, "netsentinel_calibration_info_", {})
+    actual_method = str(selected_info.get("applied_method", best_method))
+    is_calibrated = bool(selected_info.get("is_calibrated", actual_method != "none"))
+    fallback_used = bool(selected_info.get("fallback_used", False))
+    fallback_reason = selected_info.get("fallback_reason")
+    cv_used = int(selected_info.get("cv_folds_used", 0))
+
+    if fallback_used:
+        rationale = (
+            f"Calibration fallback to uncalibrated ('none') due to rare-class/single-class constraint: "
+            f"{fallback_reason} (Brier={metrics_by_method[best_method]['brier_score']:.6f}, "
+            f"ECE={metrics_by_method[best_method]['ece']:.6f})."
+        )
+    else:
+        rationale = (
+            f"Selected '{actual_method}' on validation split "
+            f"(Brier={metrics_by_method[best_method]['brier_score']:.6f}, "
+            f"ECE={metrics_by_method[best_method]['ece']:.6f})."
+        )
+
+    return selected_model, CalibrationResult(
         model_slot=model_slot,
-        selected_method=best_method,
+        selected_method=actual_method,
         is_multiclass=is_multiclass,
         candidates=metrics_by_method,
         selection_rationale=rationale,
+        is_calibrated=is_calibrated,
+        calibration_applied=is_calibrated,
+        fallback_used=fallback_used,
+        fallback_reason=fallback_reason,
+        min_class_support=min_support,
+        cv_folds_used=cv_used,
     )
