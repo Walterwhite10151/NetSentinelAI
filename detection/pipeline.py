@@ -1,0 +1,769 @@
+"""End-to-end passive detection pipeline orchestrating capture, baseline, ML/OOD, alerts & dashboard contracts."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import queue
+import threading
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+from data_pipeline.config import FeatureEngineeringConfig, PreprocessingConfig
+from data_pipeline.preprocessing import FlowPreprocessor
+from detection.contracts import (
+    BaselineAssessment,
+    BatchDetectionReport,
+    CollectorProtocol,
+    DashboardConsumerProtocol,
+    DashboardSnapshot,
+    DecisionBreakdown,
+    DetectionResult,
+    DeviceProfileSummary,
+    FlowMetadata,
+    IncidentHistoryRecord,
+    ModelOutputsSummary,
+    ModelPredictionEvidence,
+    NetworkActivityEvent,
+    PreprocessorProtocol,
+    ProcessedFlowBatch,
+    RawNetworkFlow,
+    StructuredThreatAlert,
+    utc_now,
+)
+from detection.detection_engine import DetectionEngine
+from detection.local_baseline import LocalBaselineTracker
+from detection.model_manager import (
+    KNOWN_DATASET_LIMITATIONS,
+    ModelIntegrityError,
+    ModelManager,
+)
+from detection.schema import (
+    CANONICAL_SCHEMA_HASH,
+    RecommendedAction,
+    SCHEMA_VERSION,
+    SchemaValidationError,
+    Severity,
+    Verdict,
+    verify_schema_compatibility,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PipelineBatchOutput:
+    """Output returned for a processed batch of raw network flows."""
+
+    report: BatchDetectionReport | None
+    activity_events: list[NetworkActivityEvent] = field(default_factory=list)
+    new_alerts: list[StructuredThreatAlert] = field(default_factory=list)
+    updated_incidents: list[IncidentHistoryRecord] = field(default_factory=list)
+    snapshot: DashboardSnapshot | None = None
+    ml_available: bool = True
+    warnings: list[str] = field(default_factory=list)
+
+
+class AlertDeduplicator:
+    """Bounded time-window deduplicator preventing alert floods on repeated flows."""
+
+    def __init__(
+        self,
+        dedup_window_seconds: float = 120.0,
+        max_incidents: int = 1000,
+    ) -> None:
+        if dedup_window_seconds < 0.0:
+            raise ValueError("dedup_window_seconds must be >= 0.0.")
+        if max_incidents < 1:
+            raise ValueError("max_incidents must be >= 1.")
+        self.dedup_window_seconds = float(dedup_window_seconds)
+        self.max_incidents = int(max_incidents)
+        self._lock = threading.Lock()
+        self._incidents: OrderedDict[str, IncidentHistoryRecord] = OrderedDict()
+        self._seq: int = 0
+        self._deduplicated_count: int = 0
+
+    @staticmethod
+    def make_incident_key(result: DetectionResult) -> str:
+        cat = result.attack_category or "NONE"
+        return f"{result.host_scope}|{result.verdict.value}|{cat}|{result.dst_ip}:{result.dst_port}|{result.protocol}"
+
+    def record(
+        self,
+        alert: StructuredThreatAlert,
+    ) -> tuple[bool, IncidentHistoryRecord]:
+        """Record an alert and return ``(is_new_incident, current_incident_record)``."""
+        with self._lock:
+            existing = self._incidents.get(alert.incident_key)
+            if existing is not None:
+                delta_sec = (alert.timestamp_utc - existing.last_seen_utc).total_seconds()
+                if 0.0 <= delta_sec <= self.dedup_window_seconds:
+                    new_count = existing.occurrence_count + 1
+                    merged_alert = alert.model_copy(
+                        update={
+                            "alert_id": existing.latest_alert.alert_id,
+                            "first_seen_utc": existing.first_seen_utc,
+                            "last_seen_utc": alert.timestamp_utc,
+                            "occurrence_count": new_count,
+                        }
+                    )
+                    updated = IncidentHistoryRecord(
+                        incident_id=existing.incident_id,
+                        incident_key=existing.incident_key,
+                        status="UPDATED",
+                        first_seen_utc=existing.first_seen_utc,
+                        last_seen_utc=alert.timestamp_utc,
+                        occurrence_count=new_count,
+                        latest_alert=merged_alert,
+                    )
+                    self._incidents[alert.incident_key] = updated
+                    self._incidents.move_to_end(alert.incident_key)
+                    self._deduplicated_count += 1
+                    return False, updated
+
+            self._seq += 1
+            inc_id = f"inc-{hashlib.sha1(f'{alert.incident_key}:{self._seq}'.encode('utf-8')).hexdigest()[:10]}"
+            record = IncidentHistoryRecord(
+                incident_id=inc_id,
+                incident_key=alert.incident_key,
+                status="OPEN",
+                first_seen_utc=alert.timestamp_utc,
+                last_seen_utc=alert.timestamp_utc,
+                occurrence_count=1,
+                latest_alert=alert,
+            )
+            while len(self._incidents) >= self.max_incidents:
+                self._incidents.popitem(last=False)
+            self._incidents[alert.incident_key] = record
+            return True, record
+
+    def list_incidents(self, limit: int = 100) -> list[IncidentHistoryRecord]:
+        with self._lock:
+            items = list(self._incidents.values())
+        items.reverse()
+        return items[:limit]
+
+    @property
+    def deduplicated_count(self) -> int:
+        with self._lock:
+            return self._deduplicated_count
+
+
+class NetSentinelPipeline:
+    """Connects capture, preprocessing, device baselines, ML/OOD, alerts, and dashboard outputs."""
+
+    def __init__(
+        self,
+        collector: CollectorProtocol | None = None,
+        preprocessor: PreprocessorProtocol | None = None,
+        baseline_tracker: LocalBaselineTracker | None = None,
+        model_manager: ModelManager | None = None,
+        *,
+        model_bundle_dir: str | Path | None = None,
+        auto_discover_models: bool = False,
+        verify_checksums: bool = True,
+        detection_engine: DetectionEngine | None = None,
+        dashboard_consumers: Sequence[DashboardConsumerProtocol] | None = None,
+        dedup_window_seconds: float = 120.0,
+        max_incidents: int = 1000,
+        max_activity_events: int = 500,
+        max_pending_batches: int = 32,
+        explain_mode: str = "flagged_only",
+    ) -> None:
+        self.collector = collector
+        self.baseline_tracker = baseline_tracker
+        self.dashboard_consumers: list[DashboardConsumerProtocol] = list(dashboard_consumers or ())
+        self.deduplicator = AlertDeduplicator(
+            dedup_window_seconds=dedup_window_seconds,
+            max_incidents=max_incidents,
+        )
+
+        self._model_load_error: str | None = None
+        if model_manager is not None:
+            self.model_manager: ModelManager | None = model_manager
+        elif model_bundle_dir is not None:
+            try:
+                self.model_manager = ModelManager.load_bundle(
+                    model_bundle_dir, verify_checksums=verify_checksums
+                )
+            except (ModelIntegrityError, SchemaValidationError, OSError, ValueError) as exc:
+                self._model_load_error = f"Model bundle load failed ({model_bundle_dir}): {exc}"
+                logger.warning("%s; operating in local-baseline-only mode.", self._model_load_error)
+                self.model_manager = None
+        elif auto_discover_models:
+            try:
+                self.model_manager = ModelManager.load_preferred_bundle(
+                    verify_checksums=verify_checksums
+                )
+            except (ModelIntegrityError, SchemaValidationError, OSError, ValueError) as exc:
+                self._model_load_error = f"No usable discovered model bundle: {exc}"
+                logger.info("%s; operating in local-baseline-only mode.", self._model_load_error)
+                self.model_manager = None
+        else:
+            self.model_manager = None
+
+        if preprocessor is not None:
+            self.preprocessor: PreprocessorProtocol = preprocessor
+        else:
+            loaded_prep = None
+            if self.model_manager is not None:
+                try:
+                    loaded_prep = self.model_manager.load_preprocessor()
+                except Exception as exc:
+                    logger.warning("Could not load bundle preprocessor metadata: %s", exc)
+            self.preprocessor = loaded_prep or FlowPreprocessor(
+                config=PreprocessingConfig(
+                    missing_policy="reject",
+                    inf_policy="reject",
+                    bound_violation_policy="reject",
+                    scaling_strategy="none",
+                ),
+                feature_config=FeatureEngineeringConfig(),
+            )
+
+        if detection_engine is not None:
+            self.detection_engine: DetectionEngine | None = detection_engine
+        elif self.model_manager is not None:
+            self.detection_engine = DetectionEngine(
+                model_manager=self.model_manager,
+                baseline_tracker=self.baseline_tracker,
+                explain_mode=explain_mode,  # type: ignore[arg-type]
+            )
+        else:
+            self.detection_engine = None
+
+        self._lock = threading.RLock()
+        self._activity_buffer: deque[NetworkActivityEvent] = deque(maxlen=max(1, max_activity_events))
+        self._last_verdict_by_scope: dict[str, Verdict] = {}
+        self._last_identity_source_by_scope: dict[str, str] = {}
+        self._last_device_id_by_scope: dict[str, str | None] = {}
+        self._last_verified_mac_by_scope: dict[str, str | None] = {}
+        self._alert_seq: int = 0
+        self._batches_processed: int = 0
+        self._flows_processed: int = 0
+        self._batches_dropped_queue_full: int = 0
+        self._inference_errors: int = 0
+        self._last_model_outputs: ModelOutputsSummary | None = None
+
+        self._pending_queue: queue.Queue[list[RawNetworkFlow]] = queue.Queue(
+            maxsize=max(1, max_pending_batches)
+        )
+        self._stop_event = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+
+    @property
+    def ml_available(self) -> bool:
+        return self.detection_engine is not None and self.model_manager is not None
+
+    @property
+    def model_load_error(self) -> str | None:
+        return self._model_load_error
+
+    def start(self) -> None:
+        """Start optional non-blocking background flow-processing worker thread."""
+        with self._lock:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._worker_thread = threading.Thread(
+                target=self._worker_loop,
+                name="netsentinel-detection-pipeline",
+                daemon=True,
+            )
+            self._worker_thread.start()
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """Stop background inference worker cleanly without dropping already queued batches."""
+        with self._lock:
+            worker = self._worker_thread
+            self._worker_thread = None
+            self._stop_event.set()
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=max(0.1, float(timeout)))
+        self._drain_pending()
+
+    def submit_flows(self, raw_flows: Sequence[RawNetworkFlow]) -> bool:
+        """Enqueue flows for non-blocking background inference (bounded queue)."""
+        if not raw_flows:
+            return True
+        try:
+            self._pending_queue.put_nowait(list(raw_flows))
+            return True
+        except queue.Full:
+            with self._lock:
+                self._batches_dropped_queue_full += 1
+            return False
+
+    def collect_and_analyze_once(
+        self,
+        max_flows: int = 100,
+        timeout_sec: float = 1.0,
+        update_baseline: bool = True,
+    ) -> PipelineBatchOutput:
+        """Poll collector for up to ``max_flows`` and run synchronous end-to-end analysis."""
+        if self.collector is None:
+            raise RuntimeError("No collector configured on NetSentinelPipeline.")
+        flows = self.collector.collect_batch(max_flows=max_flows, timeout_sec=timeout_sec)
+        return self.process_flows(flows, update_baseline=update_baseline)
+
+    def process_flows(
+        self,
+        raw_flows: Sequence[RawNetworkFlow],
+        update_baseline: bool = True,
+    ) -> PipelineBatchOutput:
+        """Process raw flows through preprocessing, baseline, ML/OOD, fusion, alerts & snapshot."""
+        if not raw_flows:
+            return PipelineBatchOutput(
+                report=None,
+                snapshot=self.get_dashboard_snapshot(),
+                ml_available=self.ml_available,
+            )
+
+        batch: ProcessedFlowBatch = self.preprocessor.transform(raw_flows)
+        verify_schema_compatibility(batch.schema_version, batch.schema_hash)
+        if not batch.records:
+            return PipelineBatchOutput(
+                report=None,
+                snapshot=self.get_dashboard_snapshot(),
+                ml_available=self.ml_available,
+                warnings=["All flows rejected during canonical preprocessing."],
+            )
+
+        flow_by_id = {f.flow_id: f for f in raw_flows}
+        meta_by_id = {m.flow_id: m for m in batch.records}
+        warnings: list[str] = []
+
+        if self.detection_engine is not None:
+            report = self.detection_engine.analyze_batch(batch, update_baseline=update_baseline)
+            ml_ok = True
+        else:
+            ml_ok = False
+            reason = self._model_load_error or "No ML model bundle loaded; operating in passive local-baseline-only mode."
+            warnings.append(reason)
+            report = self._analyze_baseline_only(batch, reason=reason, update_baseline=update_baseline)
+
+        activity_events: list[NetworkActivityEvent] = []
+        new_alerts: list[StructuredThreatAlert] = []
+        updated_incidents: list[IncidentHistoryRecord] = []
+
+        for result in report.results:
+            raw_flow = flow_by_id.get(result.flow_id)
+            meta = meta_by_id.get(result.flow_id)
+            total_pkts = (raw_flow.total_fwd_packets + raw_flow.total_bwd_packets) if raw_flow else 0
+            total_bytes = (raw_flow.total_fwd_bytes + raw_flow.total_bwd_bytes) if raw_flow else 0
+            dur_ms = raw_flow.flow_duration_ms if raw_flow else 0.0
+            device_id = meta.device_id if meta else (raw_flow.device_id if raw_flow else None)
+            identity_status = meta.identity_status if meta else (raw_flow.identity_status if raw_flow else "unspecified")
+            src_mac = meta.src_mac if meta else (raw_flow.src_mac if raw_flow else None)
+            verified_mac = meta.verified_mac if meta else (raw_flow.verified_mac if raw_flow else None)
+            iface = meta.interface_name if meta else (raw_flow.interface_name if raw_flow else "default")
+
+            evt = NetworkActivityEvent(
+                event_id=f"evt-{result.flow_id}",
+                flow_id=result.flow_id,
+                timestamp_utc=result.timestamp_utc,
+                device_id=device_id,
+                host_scope=result.host_scope,
+                identity_source=result.baseline_context.identity_source,
+                identity_status=identity_status,
+                src_mac=src_mac,
+                verified_mac=verified_mac,
+                src_ip=result.src_ip,
+                dst_ip=result.dst_ip,
+                src_port=result.src_port,
+                dst_port=result.dst_port,
+                protocol=result.protocol,
+                total_packets=total_pkts,
+                total_bytes=total_bytes,
+                flow_duration_ms=dur_ms,
+                verdict=result.verdict,
+                severity=result.severity,
+                ml_available=ml_ok,
+            )
+            activity_events.append(evt)
+
+            with self._lock:
+                self._activity_buffer.append(evt)
+                self._last_verdict_by_scope[result.host_scope] = result.verdict
+                self._last_identity_source_by_scope[result.host_scope] = result.baseline_context.identity_source
+                self._last_device_id_by_scope[result.host_scope] = device_id
+                self._last_verified_mac_by_scope[result.host_scope] = verified_mac
+                if ml_ok:
+                    self._last_model_outputs = result.model_outputs
+
+            if result.verdict is not Verdict.NORMAL:
+                alert = self._build_alert(
+                    result=result,
+                    raw_flow=raw_flow,
+                    meta=meta,
+                    ml_available=ml_ok,
+                    interface_name=iface,
+                )
+                is_new, inc = self.deduplicator.record(alert)
+                updated_incidents.append(inc)
+                if is_new:
+                    new_alerts.append(alert)
+
+        with self._lock:
+            self._batches_processed += 1
+            self._flows_processed += len(report.results)
+
+        snapshot = self.get_dashboard_snapshot()
+        for consumer in self.dashboard_consumers:
+            consumer.publish_report(report)
+            if hasattr(consumer, "publish_snapshot"):
+                consumer.publish_snapshot(snapshot)
+
+        return PipelineBatchOutput(
+            report=report,
+            activity_events=activity_events,
+            new_alerts=new_alerts,
+            updated_incidents=updated_incidents,
+            snapshot=snapshot,
+            ml_available=ml_ok,
+            warnings=warnings,
+        )
+
+    def _analyze_baseline_only(
+        self,
+        batch: ProcessedFlowBatch,
+        *,
+        reason: str,
+        update_baseline: bool,
+    ) -> BatchDetectionReport:
+        results: list[DetectionResult] = []
+        verdict_counts = {v.value: 0 for v in Verdict}
+        updates_to_commit: list[tuple[Any, ...]] = []
+        valid_slots: list[int] = []
+
+        for idx, meta in enumerate(batch.records):
+            row_vec = batch.features[idx]
+            if self.baseline_tracker is not None:
+                scope, identity_src = self.baseline_tracker.resolve_scope_for_metadata(meta)
+                ba = self.baseline_tracker.assess_flow(
+                    row_vec,
+                    host_scope=scope,
+                    now_utc=meta.timestamp_utc,
+                    identity_source=identity_src,
+                    metadata=meta,
+                )
+            else:
+                scope = meta.host_scope
+                ba = BaselineAssessment(
+                    host_scope=scope,
+                    baseline_status="WARMING_UP",
+                    observed_flows=0,
+                    warmup_required_flows=200,
+                    anomaly_pattern="warming_up",
+                    note="Local baseline tracker disabled.",
+                )
+
+            if ba.is_anomalous_drift:
+                verdict = Verdict.UNUSUAL_BEHAVIOUR
+                severity = (
+                    Severity.MEDIUM
+                    if ba.anomaly_pattern in ("repeated", "sudden_shift")
+                    else Severity.LOW
+                )
+                action = (
+                    RecommendedAction.ANALYST_REVIEW
+                    if severity is Severity.MEDIUM
+                    else RecommendedAction.MONITOR
+                )
+                reasons = [reason, f"Local device baseline deviation ({ba.anomaly_pattern}): {ba.note}"]
+                gates = ["ML_UNAVAILABLE_BASELINE_ONLY", "LOCAL_BASELINE_DRIFT"]
+            else:
+                verdict = Verdict.NORMAL
+                severity = Severity.INFO
+                action = RecommendedAction.LOG_ONLY
+                reasons = [reason, f"Baseline assessment: {ba.note}"]
+                gates = ["ML_UNAVAILABLE_BASELINE_ONLY"]
+
+            if update_baseline and self.baseline_tracker is not None:
+                updates_to_commit.append(
+                    (row_vec, scope, verdict, 0.0, 0.0, meta.timestamp_utc, meta)
+                )
+                valid_slots.append(idx)
+
+            neutral_outputs = ModelOutputsSummary(
+                rf_binary_attack_prob=0.0,
+                xgb_binary_attack_prob=0.0,
+                weighted_binary_attack_prob=0.0,
+                rf_multiclass_probs={},
+                xgb_multiclass_probs={},
+                weighted_multiclass_probs={},
+                multiclass_attack_prob=0.0,
+                isolation_forest_anomaly_score=0.0,
+                ood_distance_score=0.0,
+                ood_out_of_range_ratio=0.0,
+                binary_model_disagreement=0.0,
+                multiclass_jsd=0.0,
+                normalized_entropy=0.0,
+                multiclass_margin=0.0,
+            )
+            breakdown = DecisionBreakdown(
+                binary_fusion_weights={},
+                multiclass_fusion_weights={},
+                triggered_gates=gates,
+                reasons=reasons,
+                passive_only=True,
+            )
+            verdict_counts[verdict.value] += 1
+            results.append(
+                DetectionResult(
+                    flow_id=meta.flow_id,
+                    timestamp_utc=meta.timestamp_utc,
+                    src_ip=meta.src_ip,
+                    dst_ip=meta.dst_ip,
+                    src_port=meta.src_port,
+                    dst_port=meta.dst_port,
+                    protocol=meta.protocol,
+                    host_scope=scope,
+                    verdict=verdict,
+                    attack_category=None,
+                    severity=severity,
+                    recommended_action=action,
+                    calibrated_confidence=0.0,
+                    uncertainty_score=1.0,
+                    model_outputs=neutral_outputs,
+                    baseline_context=ba,
+                    decision_breakdown=breakdown,
+                    explanation=None,
+                )
+            )
+
+        if update_baseline and self.baseline_tracker is not None and updates_to_commit:
+            flags = self.baseline_tracker.update_batch_if_safe(updates_to_commit)
+            for idx, was_upd in zip(valid_slots, flags):
+                if was_upd:
+                    results[idx] = results[idx].model_copy(
+                        update={
+                            "baseline_context": results[idx].baseline_context.model_copy(
+                                update={"updated_baseline": True}
+                            )
+                        }
+                    )
+
+        return BatchDetectionReport(
+            schema_version=SCHEMA_VERSION,
+            bundle_version="unavailable-baseline-only",
+            total_flows=len(results),
+            verdict_counts=verdict_counts,
+            results=results,
+        )
+
+    def _build_alert(
+        self,
+        *,
+        result: DetectionResult,
+        raw_flow: RawNetworkFlow | None,
+        meta: FlowMetadata | None,
+        ml_available: bool,
+        interface_name: str,
+    ) -> StructuredThreatAlert:
+        with self._lock:
+            self._alert_seq += 1
+            alert_seq = self._alert_seq
+
+        inc_key = AlertDeduplicator.make_incident_key(result)
+        alert_id = f"alert-{hashlib.sha1(f'{result.flow_id}:{alert_seq}'.encode('utf-8')).hexdigest()[:12]}"
+
+        if ml_available and self.model_manager is not None:
+            meta_bundle = self.model_manager.get_bundle_metadata()
+            sup_evidence: dict[str, Any] = {
+                "available": True,
+                "bundle_version": meta_bundle.bundle_version,
+                "rf_binary_attack_prob": result.model_outputs.rf_binary_attack_prob,
+                "xgb_binary_attack_prob": result.model_outputs.xgb_binary_attack_prob,
+                "weighted_binary_attack_prob": result.model_outputs.weighted_binary_attack_prob,
+                "multiclass_attack_prob": result.model_outputs.multiclass_attack_prob,
+                "weighted_multiclass_probs": dict(result.model_outputs.weighted_multiclass_probs),
+                "binary_model_disagreement": result.model_outputs.binary_model_disagreement,
+                "multiclass_jsd": result.model_outputs.multiclass_jsd,
+                "calibration_status": meta_bundle.calibration_status,
+                "known_limitations": meta_bundle.known_limitations,
+            }
+        else:
+            sup_evidence = {
+                "available": False,
+                "reason": self._model_load_error or "no_model_bundle_loaded",
+                "known_limitations": dict(KNOWN_DATASET_LIMITATIONS),
+            }
+
+        ood_evidence: dict[str, Any] = {
+            "available": ml_available,
+            "isolation_forest_anomaly_score": result.model_outputs.isolation_forest_anomaly_score if ml_available else None,
+            "ood_distance_score": result.model_outputs.ood_distance_score if ml_available else None,
+            "ood_out_of_range_ratio": result.model_outputs.ood_out_of_range_ratio if ml_available else None,
+        }
+
+        feat_meta: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "schema_hash": CANONICAL_SCHEMA_HASH,
+            "byte_semantics": "l3_ip_total" if raw_flow is not None else "unknown",
+        }
+        if raw_flow is not None:
+            feat_meta.update(
+                {
+                    "flow_duration_ms": raw_flow.flow_duration_ms,
+                    "total_fwd_packets": raw_flow.total_fwd_packets,
+                    "total_bwd_packets": raw_flow.total_bwd_packets,
+                    "total_fwd_bytes": raw_flow.total_fwd_bytes,
+                    "total_bwd_bytes": raw_flow.total_bwd_bytes,
+                    "src_unique_dst_ports_window": raw_flow.src_unique_dst_ports_window,
+                }
+            )
+
+        return StructuredThreatAlert(
+            alert_id=alert_id,
+            incident_key=inc_key,
+            timestamp_utc=result.timestamp_utc,
+            first_seen_utc=result.timestamp_utc,
+            last_seen_utc=result.timestamp_utc,
+            occurrence_count=1,
+            flow_id=result.flow_id,
+            device_id=meta.device_id if meta else (raw_flow.device_id if raw_flow else None),
+            host_scope=result.host_scope,
+            identity_source=result.baseline_context.identity_source,
+            identity_status=meta.identity_status if meta else (raw_flow.identity_status if raw_flow else "unspecified"),
+            src_mac=meta.src_mac if meta else (raw_flow.src_mac if raw_flow else None),
+            verified_mac=meta.verified_mac if meta else (raw_flow.verified_mac if raw_flow else None),
+            src_ip=result.src_ip,
+            dst_ip=result.dst_ip,
+            src_port=result.src_port,
+            dst_port=result.dst_port,
+            protocol=result.protocol,
+            interface_name=interface_name,
+            verdict=result.verdict,
+            predicted_class=result.attack_category,
+            severity=result.severity,
+            recommended_action=result.recommended_action,
+            calibrated_confidence=result.calibrated_confidence,
+            uncertainty_score=result.uncertainty_score,
+            passive_only=True,
+            supervised_evidence=sup_evidence,
+            baseline_evidence=result.baseline_context,
+            ood_evidence=ood_evidence,
+            decision_breakdown=result.decision_breakdown,
+            explanation=result.explanation,
+            feature_metadata=feat_meta,
+        )
+
+    def get_dashboard_snapshot(self, activity_limit: int = 100, incident_limit: int = 100) -> DashboardSnapshot:
+        """Build a unified typed DashboardSnapshot from bounded internal buffers and SQLite baselines."""
+        with self._lock:
+            activity = list(self._activity_buffer)[-activity_limit:]
+            activity.reverse()
+            verdicts = dict(self._last_verdict_by_scope)
+            id_sources = dict(self._last_identity_source_by_scope)
+            dev_ids = dict(self._last_device_id_by_scope)
+            ver_macs = dict(self._last_verified_mac_by_scope)
+            health = {
+                "batches_processed": self._batches_processed,
+                "flows_processed": self._flows_processed,
+                "batches_dropped_queue_full": self._batches_dropped_queue_full,
+                "pending_batches": self._pending_queue.qsize(),
+                "inference_errors": self._inference_errors,
+                "deduplicated_alerts": self.deduplicator.deduplicated_count,
+                "model_load_error": self._model_load_error,
+            }
+
+        device_inventory: list[DeviceProfileSummary] = []
+        if self.baseline_tracker is not None:
+            cap = self.baseline_tracker.get_capacity_status()
+            health["baseline_capacity"] = cap
+            for sc in self.baseline_tracker.list_scopes():
+                scope_name = sc["host_scope"]
+                obs = int(sc["observed_flows"])
+                req = int(sc["warmup_required_flows"])
+                summary = self.baseline_tracker.get_scope_summary(scope_name)
+                device_inventory.append(
+                    DeviceProfileSummary(
+                        host_scope=scope_name,
+                        device_id=dev_ids.get(scope_name),
+                        verified_mac=ver_macs.get(scope_name),
+                        identity_source=id_sources.get(scope_name, "explicit_scope"),
+                        baseline_status="READY" if obs >= req else "WARMING_UP",
+                        observed_flows=obs,
+                        warmup_required_flows=req,
+                        baseline_age_seconds=float(sc["baseline_age_seconds"]),
+                        first_seen_utc=datetime.fromisoformat(sc["first_seen_utc"]),
+                        last_seen_utc=datetime.fromisoformat(sc["last_seen_utc"]),
+                        recent_anomaly_count=int(summary["stored_anomaly_events"]) if summary else 0,
+                        last_verdict=verdicts.get(scope_name),
+                    )
+                )
+
+        incidents = self.deduplicator.list_incidents(limit=incident_limit)
+        active_alerts = [inc.latest_alert for inc in incidents]
+
+        model_evidence = None
+        with self._lock:
+            last_outputs = self._last_model_outputs
+        if self.model_manager is not None:
+            bm = self.model_manager.get_bundle_metadata()
+            model_evidence = ModelPredictionEvidence(
+                bundle_version=bm.bundle_version,
+                schema_version=bm.schema_version,
+                schema_hash=bm.schema_hash,
+                calibration_status=bm.calibration_status,
+                training_provenance=bm.training_provenance,
+                known_limitations=bm.known_limitations,
+                validation_metrics=bm.validation_metrics,
+                model_outputs=last_outputs,
+            )
+        else:
+            model_evidence = ModelPredictionEvidence(
+                bundle_version="unavailable-baseline-only",
+                calibration_status={},
+                training_provenance={"error": self._model_load_error or "no_model_bundle_loaded"},
+                known_limitations=dict(KNOWN_DATASET_LIMITATIONS),
+                validation_metrics={},
+                model_outputs=None,
+            )
+
+        return DashboardSnapshot(
+            schema_version=SCHEMA_VERSION,
+            generated_at_utc=utc_now(),
+            ml_available=self.ml_available,
+            passive_only=True,
+            pipeline_health=health,
+            recent_activity=activity,
+            device_inventory=device_inventory,
+            active_alerts=active_alerts,
+            incident_history=incidents,
+            model_evidence_summary=model_evidence,
+        )
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                batch = self._pending_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                self.process_flows(batch)
+            except Exception as exc:
+                with self._lock:
+                    self._inference_errors += 1
+                logger.warning("Background pipeline batch failed cleanly: %s", exc)
+            finally:
+                self._pending_queue.task_done()
+
+    def _drain_pending(self) -> None:
+        while True:
+            try:
+                batch = self._pending_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self.process_flows(batch)
+            except Exception as exc:
+                with self._lock:
+                    self._inference_errors += 1
+                logger.warning("Pipeline drain batch failed cleanly: %s", exc)
+            finally:
+                self._pending_queue.task_done()

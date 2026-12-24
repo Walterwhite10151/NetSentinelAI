@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal, Protocol, Sequence, runtime_checkable
+from typing import Any, Literal, Protocol, Sequence, runtime_checkable
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -348,6 +348,147 @@ class BatchDetectionReport(BaseModel):
     total_flows: int = Field(..., ge=0)
     verdict_counts: dict[str, int]
     results: list[DetectionResult]
+
+
+class ModelBundleMetadata(BaseModel):
+    """Discovered/loaded model bundle provenance, calibration, and limitation summary."""
+
+    bundle_dir: str | None = None
+    bundle_version: str
+    created_at_utc: str | None = None
+    schema_version: str = SCHEMA_VERSION
+    schema_hash: str = CANONICAL_SCHEMA_HASH
+    classes: tuple[str, ...] = ()
+    calibration_status: dict[str, Any] = Field(default_factory=dict)
+    training_provenance: dict[str, Any] = Field(default_factory=dict)
+    has_preprocessing_bundle: bool = False
+    preprocessing_config: dict[str, Any] | None = None
+    known_limitations: dict[str, Any] = Field(default_factory=dict)
+    validation_metrics: dict[str, ModelValidationMetrics] = Field(default_factory=dict)
+
+
+class NetworkActivityEvent(BaseModel):
+    """Normalized network activity feed event for Divy's dashboard."""
+
+    event_id: str = Field(..., min_length=1)
+    flow_id: str = Field(..., min_length=1)
+    timestamp_utc: datetime
+    device_id: str | None = None
+    host_scope: str
+    identity_source: str = "unspecified"
+    identity_status: str = "unspecified"
+    src_mac: str | None = None
+    verified_mac: str | None = None
+    src_ip: str
+    dst_ip: str
+    src_port: int = Field(..., ge=0, le=65535)
+    dst_port: int = Field(..., ge=0, le=65535)
+    protocol: str
+    total_packets: int = Field(0, ge=0)
+    total_bytes: int = Field(0, ge=0)
+    flow_duration_ms: float = Field(0.0, ge=0.0)
+    verdict: Verdict
+    severity: Severity
+    ml_available: bool = True
+
+
+class DeviceProfileSummary(BaseModel):
+    """Per-device inventory and local behavioural baseline summary for dashboard panels."""
+
+    host_scope: str
+    device_id: str | None = None
+    verified_mac: str | None = None
+    identity_source: str = "explicit_scope"
+    baseline_status: Literal["WARMING_UP", "READY"]
+    observed_flows: int = Field(..., ge=0)
+    warmup_required_flows: int = Field(..., ge=1)
+    baseline_age_seconds: float = Field(0.0, ge=0.0)
+    first_seen_utc: datetime | None = None
+    last_seen_utc: datetime | None = None
+    is_pinned: bool = False
+    recent_anomaly_count: int = Field(0, ge=0)
+    last_verdict: Verdict | None = None
+
+
+class StructuredThreatAlert(BaseModel):
+    """End-to-end structured threat alert carrying supervised, baseline, OOD, and SHAP evidence."""
+
+    alert_id: str = Field(..., min_length=1)
+    incident_key: str = Field(..., min_length=1)
+    timestamp_utc: datetime
+    first_seen_utc: datetime
+    last_seen_utc: datetime
+    occurrence_count: int = Field(1, ge=1)
+
+    flow_id: str
+    device_id: str | None = None
+    host_scope: str
+    identity_source: str
+    identity_status: str
+    src_mac: str | None = None
+    verified_mac: str | None = None
+
+    src_ip: str
+    dst_ip: str
+    src_port: int = Field(..., ge=0, le=65535)
+    dst_port: int = Field(..., ge=0, le=65535)
+    protocol: str
+    interface_name: str = "default"
+
+    verdict: Verdict
+    predicted_class: str | None = None
+    severity: Severity
+    recommended_action: RecommendedAction
+    calibrated_confidence: float = Field(..., ge=0.0, le=1.0)
+    uncertainty_score: float = Field(..., ge=0.0, le=1.0)
+    passive_only: bool = True
+
+    supervised_evidence: dict[str, Any] = Field(default_factory=dict)
+    baseline_evidence: BaselineAssessment
+    ood_evidence: dict[str, Any] = Field(default_factory=dict)
+    decision_breakdown: DecisionBreakdown
+    explanation: ShapExplanation | None = None
+    feature_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelPredictionEvidence(BaseModel):
+    """Dashboard summary pairing per-flow model outputs with bundle provenance and limitations."""
+
+    bundle_version: str
+    schema_version: str = SCHEMA_VERSION
+    schema_hash: str = CANONICAL_SCHEMA_HASH
+    calibration_status: dict[str, Any] = Field(default_factory=dict)
+    training_provenance: dict[str, Any] = Field(default_factory=dict)
+    known_limitations: dict[str, Any] = Field(default_factory=dict)
+    validation_metrics: dict[str, ModelValidationMetrics] = Field(default_factory=dict)
+    model_outputs: ModelOutputsSummary | None = None
+
+
+class IncidentHistoryRecord(BaseModel):
+    """Deduplicated incident history entry updated across repeated matching flows."""
+
+    incident_id: str = Field(..., min_length=1)
+    incident_key: str = Field(..., min_length=1)
+    status: Literal["OPEN", "UPDATED", "RESOLVED"] = "OPEN"
+    first_seen_utc: datetime
+    last_seen_utc: datetime
+    occurrence_count: int = Field(1, ge=1)
+    latest_alert: StructuredThreatAlert
+
+
+class DashboardSnapshot(BaseModel):
+    """Unified typed payload designed for Divy's Streamlit dashboard consumption."""
+
+    schema_version: str = SCHEMA_VERSION
+    generated_at_utc: datetime = Field(default_factory=utc_now)
+    ml_available: bool = True
+    passive_only: bool = True
+    pipeline_health: dict[str, Any] = Field(default_factory=dict)
+    recent_activity: list[NetworkActivityEvent] = Field(default_factory=list)
+    device_inventory: list[DeviceProfileSummary] = Field(default_factory=list)
+    active_alerts: list[StructuredThreatAlert] = Field(default_factory=list)
+    incident_history: list[IncidentHistoryRecord] = Field(default_factory=list)
+    model_evidence_summary: ModelPredictionEvidence | None = None
 
 
 # ---------------------------------------------------------------------------

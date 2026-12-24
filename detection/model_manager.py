@@ -23,7 +23,7 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedShuffleSplit
 from xgboost import XGBClassifier
 
-from detection.contracts import DecisionPolicy, ModelValidationMetrics
+from detection.contracts import DecisionPolicy, ModelBundleMetadata, ModelValidationMetrics
 from detection.schema import (
     CANONICAL_CLASSES,
     CANONICAL_FEATURE_NAMES,
@@ -39,6 +39,40 @@ logger = logging.getLogger(__name__)
 
 class ModelIntegrityError(RuntimeError):
     """Raised when a model bundle is incomplete, missing, or fails SHA-256 verification."""
+
+
+KNOWN_DATASET_LIMITATIONS: dict[str, Any] = {
+    "cic_ids2017_botnet_f1": 0.0,
+    "cic_ids2017_botnet_note": "BOTNET test F1=0.0000 in reported CIC-IDS2017 evaluation (temporal/session drift).",
+    "cse_cic_ids2018_cross_dataset": {
+        "binary_f1": 0.1121,
+        "fpr": 0.2406,
+        "note": "Poor cross-dataset generalization on CSE-CIC-IDS2018.",
+    },
+    "feature_28_psi": 11.54,
+    "feature_28_note": "src_unique_dst_ports_window exhibits PSI=11.54 across offline single-flow CSV vs live rolling window.",
+    "byte_semantics_mismatch": {
+        "training_csv": "l4_payload_only",
+        "live_collector": "l3_ip_total",
+        "affected_features": 8,
+    },
+}
+
+
+def _inspect_calibration_status(model: Any) -> dict[str, Any]:
+    """Return runtime calibration metadata without concealing uncalibrated fallbacks."""
+    if isinstance(model, CalibratedClassifierCV):
+        return {
+            "calibrated": True,
+            "method": getattr(model, "method", "unknown"),
+            "cv": getattr(model, "cv", None),
+            "n_calibrated_folds": len(getattr(model, "calibrated_classifiers_", [])),
+        }
+    return {
+        "calibrated": False,
+        "method": "uncalibrated_fallback",
+        "estimator_type": type(model).__name__,
+    }
 
 
 @dataclass(frozen=True)
@@ -434,6 +468,12 @@ class ModelManager:
         classes: tuple[str, ...] = CANONICAL_CLASSES,
         xgb_multiclass_classes: tuple[str, ...] | None = None,
         rf_multiclass_classes: tuple[str, ...] | None = None,
+        bundle_dir: str | Path | None = None,
+        created_at_utc: str | None = None,
+        calibration_status: dict[str, Any] | None = None,
+        training_provenance: dict[str, Any] | None = None,
+        preprocessing_metadata: dict[str, Any] | None = None,
+        known_limitations: dict[str, Any] | None = None,
     ) -> None:
         self.bundle_version = bundle_version
         self.rf_binary = rf_binary
@@ -447,6 +487,50 @@ class ModelManager:
         self.classes = classes
         self.xgb_multiclass_classes = xgb_multiclass_classes
         self.rf_multiclass_classes = rf_multiclass_classes
+        self.bundle_dir = str(bundle_dir) if bundle_dir is not None else None
+        self.created_at_utc = created_at_utc
+        self.calibration_status = calibration_status or {
+            "rf_binary": _inspect_calibration_status(rf_binary),
+            "xgb_binary": _inspect_calibration_status(xgb_binary),
+            "rf_multiclass": _inspect_calibration_status(rf_multiclass),
+            "xgb_multiclass": _inspect_calibration_status(xgb_multiclass),
+        }
+        self.training_provenance = training_provenance or {}
+        self.preprocessing_metadata = preprocessing_metadata
+        self.known_limitations = dict(known_limitations) if known_limitations is not None else dict(KNOWN_DATASET_LIMITATIONS)
+
+    def get_bundle_metadata(self) -> ModelBundleMetadata:
+        """Return typed metadata covering provenance, calibration, preprocessing, and limitations."""
+        prep_cfg = None
+        if self.preprocessing_metadata:
+            payload = self.preprocessing_metadata.get("payload", self.preprocessing_metadata)
+            if isinstance(payload, dict):
+                prep_cfg = payload.get("config")
+        return ModelBundleMetadata(
+            bundle_dir=self.bundle_dir,
+            bundle_version=self.bundle_version,
+            created_at_utc=self.created_at_utc,
+            schema_version=SCHEMA_VERSION,
+            schema_hash=CANONICAL_SCHEMA_HASH,
+            classes=tuple(self.classes),
+            calibration_status=dict(self.calibration_status),
+            training_provenance=dict(self.training_provenance),
+            has_preprocessing_bundle=self.preprocessing_metadata is not None,
+            preprocessing_config=prep_cfg,
+            known_limitations=dict(self.known_limitations),
+            validation_metrics=dict(self.validation_metrics),
+        )
+
+    def load_preprocessor(self) -> Any | None:
+        """Instantiate compatible FlowPreprocessor from companion bundle metadata if present."""
+        if not self.bundle_dir:
+            return None
+        prep_path = Path(self.bundle_dir) / "preprocessing_metadata.json"
+        if not prep_path.is_file():
+            return None
+        from data_pipeline.preprocessing import FlowPreprocessor
+
+        return FlowPreprocessor.load(prep_path, verify_checksum=True)
 
     @classmethod
     def fit_from_canonical(
@@ -781,6 +865,11 @@ class ModelManager:
             manifest.get("schema_version", ""),
             manifest.get("schema_hash", ""),
         )
+        manifest_features = manifest.get("feature_names")
+        if manifest_features is not None and tuple(manifest_features) != CANONICAL_FEATURE_NAMES:
+            raise SchemaValidationError(
+                f"Bundle manifest feature_names mismatch in {source_dir}: expected canonical 28-feature order."
+            )
 
         checksums = manifest.get("sha256_checksums", {})
         for filename in cls.ARTIFACT_FILES:
@@ -813,8 +902,42 @@ class ModelManager:
         except Exception as exc:
             raise ModelIntegrityError(f"Failed to deserialize model artifact from {source_dir}: {exc}") from exc
 
+        prep_meta: dict[str, Any] | None = None
+        prep_path = source_dir / "preprocessing_metadata.json"
+        if prep_path.is_file():
+            try:
+                prep_raw = json.loads(prep_path.read_text(encoding="utf-8"))
+                prep_payload = prep_raw.get("payload", prep_raw)
+                if isinstance(prep_payload, dict) and "schema_version" in prep_payload and "schema_hash" in prep_payload:
+                    verify_schema_compatibility(
+                        prep_payload["schema_version"], prep_payload["schema_hash"]
+                    )
+                prep_meta = prep_raw
+            except Exception as exc:
+                raise ModelIntegrityError(f"Invalid preprocessing_metadata.json in {source_dir}: {exc}") from exc
+
+        provenance: dict[str, Any] = {
+            "manifest_created_at_utc": manifest.get("created_at_utc"),
+            "feature_count": len(manifest_features or CANONICAL_FEATURE_NAMES),
+        }
+        summary_path = source_dir / "training_summary.json"
+        if summary_path.is_file():
+            try:
+                summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+                for key in ("dataset_source", "byte_semantics", "generated_at_utc", "trained_metadata"):
+                    if key in summary_data:
+                        provenance[key] = summary_data[key]
+            except Exception as exc:
+                logger.warning("Failed to parse optional training_summary.json in %s: %s", source_dir, exc)
+
         rf_cls_raw = manifest.get("rf_multiclass_classes")
         xgb_cls_raw = manifest.get("xgb_multiclass_classes")
+        cal_status = {
+            "rf_binary": _inspect_calibration_status(rf_binary),
+            "xgb_binary": _inspect_calibration_status(xgb_binary),
+            "rf_multiclass": _inspect_calibration_status(rf_multiclass),
+            "xgb_multiclass": _inspect_calibration_status(xgb_multiclass),
+        }
 
         return cls(
             bundle_version=str(manifest["bundle_version"]),
@@ -829,4 +952,69 @@ class ModelManager:
             classes=tuple(manifest.get("classes", CANONICAL_CLASSES)),
             rf_multiclass_classes=tuple(rf_cls_raw) if rf_cls_raw is not None else None,
             xgb_multiclass_classes=tuple(xgb_cls_raw) if xgb_cls_raw is not None else None,
+            bundle_dir=source_dir,
+            created_at_utc=manifest.get("created_at_utc"),
+            calibration_status=cal_status,
+            training_provenance=provenance,
+            preprocessing_metadata=prep_meta,
+            known_limitations=dict(KNOWN_DATASET_LIMITATIONS),
+        )
+
+    @classmethod
+    def discover_bundles(
+        cls,
+        search_roots: Sequence[str | Path] = ("models/v2", "models"),
+    ) -> list[Path]:
+        """Discover candidate bundle directories containing a manifest.json deterministically."""
+        found: list[Path] = []
+        seen: set[Path] = set()
+        preferred_order = ("candidate_003", "candidate_002", "candidate_001")
+
+        for root in search_roots:
+            root_path = Path(root)
+            if not root_path.exists():
+                continue
+            if (root_path / "manifest.json").is_file():
+                res = root_path.resolve()
+                if res not in seen:
+                    seen.add(res)
+                    found.append(root_path)
+            if root_path.is_dir():
+                subdirs = [p for p in root_path.iterdir() if p.is_dir()]
+                # Put known preferred candidates first, then descending alphabetical order
+                subdirs.sort(
+                    key=lambda p: (
+                        0 if p.name in preferred_order else 1,
+                        preferred_order.index(p.name) if p.name in preferred_order else 0,
+                        p.name,
+                    )
+                )
+                for sub in subdirs:
+                    if (sub / "manifest.json").is_file():
+                        res = sub.resolve()
+                        if res not in seen:
+                            seen.add(res)
+                            found.append(sub)
+        return found
+
+    @classmethod
+    def load_preferred_bundle(
+        cls,
+        search_roots: Sequence[str | Path] = ("models/v2", "models"),
+        verify_checksums: bool = True,
+    ) -> "ModelManager":
+        """Discover and load the highest-priority valid bundle across search roots."""
+        candidates = cls.discover_bundles(search_roots=search_roots)
+        if not candidates:
+            raise ModelIntegrityError(
+                f"No model bundles containing manifest.json found under {[str(r) for r in search_roots]}."
+            )
+        errors: list[str] = []
+        for bundle_dir in candidates:
+            try:
+                return cls.load_bundle(bundle_dir, verify_checksums=verify_checksums)
+            except Exception as exc:
+                errors.append(f"{bundle_dir}: {exc}")
+        raise ModelIntegrityError(
+            "Failed to load any discovered model bundle: " + "; ".join(errors)
         )
