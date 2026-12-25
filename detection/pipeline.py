@@ -275,14 +275,20 @@ class NetSentinelPipeline:
         self._last_device_id_by_scope: dict[str, str | None] = {}
         self._last_verified_mac_by_scope: dict[str, str | None] = {}
         self._alert_seq: int = 0
+        self._batches_submitted: int = 0
+        self._flows_submitted: int = 0
         self._batches_processed: int = 0
         self._flows_processed: int = 0
         self._batches_dropped_queue_full: int = 0
+        self._flows_dropped_queue_full: int = 0
+        self._queue_high_water_mark: int = 0
+        self._max_pending_batches: int = max(1, int(max_pending_batches))
         self._inference_errors: int = 0
+        self._last_processing_error: str | None = None
         self._last_model_outputs: ModelOutputsSummary | None = None
 
         self._pending_queue: queue.Queue[list[RawNetworkFlow]] = queue.Queue(
-            maxsize=max(1, max_pending_batches)
+            maxsize=self._max_pending_batches
         )
         self._stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
@@ -551,17 +557,83 @@ class NetSentinelPipeline:
                         self._capture_error = err_detail
                     break
 
-    def submit_flows(self, raw_flows: Sequence[RawNetworkFlow]) -> bool:
-        """Enqueue flows for non-blocking background inference (bounded queue)."""
+    def submit_flows(
+        self,
+        raw_flows: Sequence[RawNetworkFlow],
+        *,
+        block: bool = False,
+        timeout: float = 0.0,
+    ) -> bool:
+        """Enqueue flows for background inference while tracking queue telemetry and overflow drops."""
         if not raw_flows:
             return True
+        batch = list(raw_flows)
+        flow_cnt = len(batch)
+        with self._lock:
+            self._batches_submitted += 1
+            self._flows_submitted += flow_cnt
         try:
-            self._pending_queue.put_nowait(list(raw_flows))
+            if block:
+                self._pending_queue.put(batch, block=True, timeout=max(0.0, float(timeout)))
+            else:
+                self._pending_queue.put_nowait(batch)
+            with self._lock:
+                q_now = self._pending_queue.qsize()
+                if q_now > self._queue_high_water_mark:
+                    self._queue_high_water_mark = q_now
             return True
         except queue.Full:
             with self._lock:
                 self._batches_dropped_queue_full += 1
+                self._flows_dropped_queue_full += flow_cnt
+                if self._max_pending_batches > self._queue_high_water_mark:
+                    self._queue_high_water_mark = self._max_pending_batches
+                drop_batches = self._batches_dropped_queue_full
+                drop_flows = self._flows_dropped_queue_full
+            if drop_batches in (1, 2, 5, 10, 25, 50) or drop_batches % 100 == 0:
+                logger.warning(
+                    "Pipeline bounded queue full (capacity=%d): dropped batch #%d (%d cumulative dropped flows) — monitoring DEGRADED.",
+                    self._max_pending_batches,
+                    drop_batches,
+                    drop_flows,
+                )
             return False
+
+    def get_queue_telemetry(self) -> dict[str, Any]:
+        """Return thread-safe bounded-queue telemetry and explicit degraded-monitoring status."""
+        with self._lock:
+            pending = self._pending_queue.qsize()
+            hwm = max(self._queue_high_water_mark, pending)
+            degraded_reasons: list[str] = []
+            if self._batches_dropped_queue_full > 0:
+                degraded_reasons.append(
+                    f"Bounded queue overflow: dropped {self._batches_dropped_queue_full} batch(es) "
+                    f"({self._flows_dropped_queue_full} flow(s)) at capacity {self._max_pending_batches}."
+                )
+            if self._inference_errors > 0:
+                degraded_reasons.append(
+                    f"Pipeline processing error(s) ({self._inference_errors}): "
+                    f"{self._last_processing_error or 'see logs'}."
+                )
+            if self._capture_state is CaptureState.ERROR:
+                degraded_reasons.append(
+                    f"Live capture error: {self._capture_error or 'capture failed'}."
+                )
+            return {
+                "batches_submitted": self._batches_submitted,
+                "batches_processed": self._batches_processed,
+                "batches_dropped_queue_full": self._batches_dropped_queue_full,
+                "flows_submitted": self._flows_submitted,
+                "flows_processed": self._flows_processed,
+                "flows_dropped_queue_full": self._flows_dropped_queue_full,
+                "pending_batches": pending,
+                "max_pending_batches": self._max_pending_batches,
+                "queue_high_water_mark": hwm,
+                "processing_errors": self._inference_errors,
+                "last_processing_error": self._last_processing_error,
+                "degraded_monitoring": bool(degraded_reasons),
+                "degraded_reasons": degraded_reasons,
+            }
 
     def collect_and_analyze_once(
         self,
@@ -779,6 +851,7 @@ class NetSentinelPipeline:
                 triggered_gates=gates,
                 reasons=reasons,
                 passive_only=True,
+                detection_origin="baseline_only",
             )
             verdict_counts[verdict.value] += 1
             results.append(
@@ -852,6 +925,7 @@ class NetSentinelPipeline:
                 "weighted_multiclass_probs": dict(result.model_outputs.weighted_multiclass_probs),
                 "binary_model_disagreement": result.model_outputs.binary_model_disagreement,
                 "multiclass_jsd": result.model_outputs.multiclass_jsd,
+                "detection_origin": result.decision_breakdown.detection_origin,
                 "calibration_status": meta_bundle.calibration_status,
                 "known_limitations": meta_bundle.known_limitations,
             }
@@ -935,6 +1009,7 @@ class NetSentinelPipeline:
             except Exception:
                 collector_metrics_dict = None
 
+        q_tel = self.get_queue_telemetry()
         with self._lock:
             activity = list(self._activity_buffer)[-activity_limit:]
             activity.reverse()
@@ -943,11 +1018,20 @@ class NetSentinelPipeline:
             dev_ids = dict(self._last_device_id_by_scope)
             ver_macs = dict(self._last_verified_mac_by_scope)
             health: dict[str, Any] = {
-                "batches_processed": self._batches_processed,
-                "flows_processed": self._flows_processed,
-                "batches_dropped_queue_full": self._batches_dropped_queue_full,
-                "pending_batches": self._pending_queue.qsize(),
-                "inference_errors": self._inference_errors,
+                "batches_submitted": q_tel["batches_submitted"],
+                "batches_processed": q_tel["batches_processed"],
+                "batches_dropped_queue_full": q_tel["batches_dropped_queue_full"],
+                "flows_submitted": q_tel["flows_submitted"],
+                "flows_processed": q_tel["flows_processed"],
+                "flows_dropped_queue_full": q_tel["flows_dropped_queue_full"],
+                "pending_batches": q_tel["pending_batches"],
+                "max_pending_batches": q_tel["max_pending_batches"],
+                "queue_high_water_mark": q_tel["queue_high_water_mark"],
+                "processing_errors": q_tel["processing_errors"],
+                "last_processing_error": q_tel["last_processing_error"],
+                "inference_errors": q_tel["processing_errors"],
+                "degraded_monitoring": q_tel["degraded_monitoring"],
+                "degraded_reasons": list(q_tel["degraded_reasons"]),
                 "deduplicated_alerts": self.deduplicator.deduplicated_count,
                 "model_load_error": self._model_load_error,
                 "capture_state": self._capture_state.value,
@@ -1036,6 +1120,7 @@ class NetSentinelPipeline:
             except Exception as exc:
                 with self._lock:
                     self._inference_errors += 1
+                    self._last_processing_error = str(exc)
                 logger.warning("Background pipeline batch failed cleanly: %s", exc)
             finally:
                 self._pending_queue.task_done()
@@ -1051,6 +1136,7 @@ class NetSentinelPipeline:
             except Exception as exc:
                 with self._lock:
                     self._inference_errors += 1
+                    self._last_processing_error = str(exc)
                 logger.warning("Pipeline drain batch failed cleanly: %s", exc)
             finally:
                 self._pending_queue.task_done()

@@ -73,6 +73,12 @@ class OverviewMetrics:
     mac_derived_devices: int = 0
     unverified_identities: int = 0
     interface_fallback_scopes: int = 0
+    degraded_monitoring: bool = False
+    dropped_batches: int = 0
+    dropped_flows: int = 0
+    pending_batches: int = 0
+    queue_high_water_mark: int = 0
+    processing_errors: int = 0
 
 
 @dataclass(frozen=True)

@@ -235,6 +235,12 @@ def compute_overview_metrics(
         mac_derived_devices=mac_derived,
         unverified_identities=unverified_id,
         interface_fallback_scopes=iface_fallback,
+        degraded_monitoring=bool(snapshot.pipeline_health.get("degraded_monitoring", False)),
+        dropped_batches=int(snapshot.pipeline_health.get("batches_dropped_queue_full", 0)),
+        dropped_flows=int(snapshot.pipeline_health.get("flows_dropped_queue_full", 0)),
+        pending_batches=int(snapshot.pipeline_health.get("pending_batches", 0)),
+        queue_high_water_mark=int(snapshot.pipeline_health.get("queue_high_water_mark", 0)),
+        processing_errors=int(snapshot.pipeline_health.get("processing_errors", snapshot.pipeline_health.get("inference_errors", 0))),
     )
 
 
@@ -670,6 +676,10 @@ class DashboardDataService:
             cap_err = self._pipeline.capture_error or self._capture_error
             if cap_state == "error" and cap_err:
                 warnings.append(f"Live capture error: {cap_err}")
+            for deg_reason in snapshot.pipeline_health.get("degraded_reasons", []) or []:
+                msg = f"DEGRADED MONITORING: {deg_reason}"
+                if msg not in warnings and str(deg_reason) not in warnings:
+                    warnings.append(msg)
             coll_metrics = snapshot.pipeline_health.get("collector_metrics", {})
             return DashboardState(
                 mode=DashboardMode.LIVE,

@@ -299,6 +299,7 @@ class DetectionEngine:
                             update={
                                 "triggered_gates": gates,
                                 "reasons": reasons,
+                                "detection_origin": "session_context_inherited",
                                 "session_context_status": "inherited_session",
                                 "parent_session_flow_id": ctx.session_flow_id,
                                 "correlated_incident_key": ctx.incident_key,
@@ -325,6 +326,7 @@ class DetectionEngine:
                             update={
                                 "triggered_gates": gates,
                                 "reasons": reasons,
+                                "detection_origin": "uncertain_missing_context",
                                 "session_context_status": (
                                     "expired_context_uncertain"
                                     if ctx_status == "expired"

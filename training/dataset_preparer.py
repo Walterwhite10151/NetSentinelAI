@@ -974,12 +974,14 @@ class ReproducibleDatasetPreparer:
             label_fn = None
             entry_max_packets = max_packets_per_file
             entry_max_flows = None
+            split_group = None
             if isinstance(entry, Mapping):
                 p_path = Path(entry["pcap_path"])
                 day_label = entry.get("day_label")
                 labels_csv = entry.get("labels_csv")
                 flow_labels = entry.get("flow_labels")
                 label_fn = entry.get("label_fn")
+                split_group = entry.get("split_group")
                 if entry.get("max_packets") is not None:
                     entry_max_packets = int(entry["max_packets"])
                 if entry.get("max_flows") is not None:
@@ -1042,7 +1044,7 @@ class ReproducibleDatasetPreparer:
 
             all_flows.extend(flows)
             all_labels.extend(labels)
-            all_sources.extend([p_path.name] * len(flows))
+            all_sources.extend([str(split_group or p_path.name)] * len(flows))
             per_file_stats.append(file_stat)
 
         return self.prepare_from_flows(

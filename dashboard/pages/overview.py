@@ -39,12 +39,15 @@ def render_overview_page(state: DashboardState) -> None:
         if metrics.is_demo_data:
             status_text = "DEMO FIXTURES"
             accent = SOC_COLORS["amber"]
-        elif state.capture_state == "running":
-            status_text = "CAPTURE RUNNING"
-            accent = SOC_COLORS["green"]
         elif state.capture_state == "error":
             status_text = "CAPTURE ERROR"
             accent = SOC_COLORS["red"]
+        elif metrics.degraded_monitoring:
+            status_text = "DEGRADED MONITORING"
+            accent = SOC_COLORS["red"]
+        elif state.capture_state == "running":
+            status_text = "CAPTURE RUNNING"
+            accent = SOC_COLORS["green"]
         else:
             status_text = f"LIVE ({state.capture_state.upper()})"
             accent = SOC_COLORS["blue"]
@@ -69,8 +72,13 @@ def render_overview_page(state: DashboardState) -> None:
         render_metric_card(
             "Total Flows Processed",
             metrics.total_flows_processed,
-            f"Recent buffer: {len(snapshot.recent_activity)} events",
-            accent=SOC_COLORS["blue"],
+            (
+                f"Dropped: {metrics.dropped_flows} ({metrics.dropped_batches} batches) · "
+                f"Queue HWM: {metrics.queue_high_water_mark}"
+                if metrics.degraded_monitoring or metrics.dropped_batches > 0
+                else f"Recent buffer: {len(snapshot.recent_activity)} events · Queue HWM: {metrics.queue_high_water_mark}"
+            ),
+            accent=SOC_COLORS["red"] if metrics.dropped_batches > 0 else SOC_COLORS["blue"],
         )
     with c4:
         render_metric_card(
