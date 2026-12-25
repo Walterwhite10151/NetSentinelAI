@@ -422,3 +422,40 @@ def validate_pcap_dataset_source(
         warnings=warnings,
         errors=errors,
     )
+
+
+def validate_pcap_csv_label_compatibility(
+    pcap_path: str | Path,
+    csv_path: str | Path,
+    *,
+    dataset_profile: str = "cic_ids2017_traffic_labelling",
+    max_time_delta_sec: float = 120.0,
+    ambiguous_window_sec: float = 2.0,
+    idle_timeout_sec: float = 60.0,
+    max_packets: int | None = None,
+) -> dict[str, Any]:
+    """Validate 5-tuple & timestamp label matching between genuine PCAP flows and a companion CSV."""
+    from training.dataset_preparer import match_pcap_flows_with_csv_labels
+
+    pcap_file = Path(pcap_path)
+    csv_file = Path(csv_path)
+    flows = extract_raw_flows_from_pcap(
+        pcap_file,
+        idle_timeout_sec=idle_timeout_sec,
+        max_packets=max_packets,
+    )
+    _, match_report = match_pcap_flows_with_csv_labels(
+        flows=flows,
+        csv_path=csv_file,
+        dataset_profile=dataset_profile,
+        max_time_delta_sec=max_time_delta_sec,
+        ambiguous_window_sec=ambiguous_window_sec,
+    )
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "pcap_file": str(pcap_file),
+        "csv_file": str(csv_file),
+        "dataset_profile": dataset_profile,
+        "supports_canonical_l3_bytes": True,
+        "match_report": match_report,
+    }

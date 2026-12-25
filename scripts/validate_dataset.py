@@ -19,6 +19,7 @@ from data_pipeline.distribution_monitor import DataQualityMonitor, ReferenceDist
 from data_pipeline._schema_bridge import CANONICAL_FEATURE_NAMES, CANONICAL_SCHEMA_HASH, SCHEMA_VERSION
 from training.dataset_validator import (
     validate_csv_dataset_source,
+    validate_pcap_csv_label_compatibility,
     validate_pcap_dataset_source,
 )
 
@@ -37,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset-id", default=None, help="Optional CIC catalog dataset_id for completeness checks.")
     parser.add_argument("--profile", default="auto", help="Dataset profile for raw CSV mode.")
     parser.add_argument("--max-rows", type=int, default=None, help="Optional row/packet cap for validation.")
+    parser.add_argument("--compare-csv", default=None, help="Optional companion TrafficLabelling CSV to test PCAP label matching.")
     parser.add_argument("--reference", default=None, help="Optional reference_distribution.json for drift monitoring.")
     parser.add_argument("--output-json", default=None, help="Optional path to save JSON diagnostics.")
     return parser
@@ -103,6 +105,14 @@ def main(argv: list[str] | None = None) -> int:
             max_packets_per_file=args.max_rows,
         )
         payload = rep.to_dict()
+        if args.compare_csv:
+            prof = "cic_ids2017_traffic_labelling" if args.profile == "auto" else args.profile
+            payload["label_compatibility"] = validate_pcap_csv_label_compatibility(
+                pcap_path=path,
+                csv_path=args.compare_csv,
+                dataset_profile=prof,
+                max_packets=args.max_rows,
+            )
         ok = rep.is_readable and not rep.errors
     else:
         X, names, protos = _load_matrix(path)

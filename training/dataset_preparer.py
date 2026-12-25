@@ -196,14 +196,22 @@ def match_pcap_flows_with_csv_labels(
     *,
     dataset_profile: str = "cic_ids2017_traffic_labelling",
     max_time_delta_sec: float = 120.0,
+    ambiguous_window_sec: float = 2.0,
     unmatched_label: str = UNKNOWN_LABEL,
+    ambiguous_label: str = UNKNOWN_LABEL,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Attach ground-truth labels from a TrafficLabelling/CIC CSV onto PCAP L3 flows by 5-tuple & time."""
+    """Attach ground-truth labels from a TrafficLabelling/CIC CSV onto PCAP L3 flows by 5-tuple & time.
+
+    Never silently assigns a label when candidate CSV rows conflict within ``ambiguous_window_sec``
+    (or when untimed 5-tuple candidates disagree); ambiguous flows are routed to ``ambiguous_label``.
+    """
     ing_cfg = IngestionConfig(chunk_size=50_000, drop_duplicates=False, preserve_original_label=True)
     ingester = CSVIngestionEngine(dataset_profile=dataset_profile, config=ing_cfg)
-    df_csv, _, _ = ingester.ingest(csv_path)
+    df_csv, ing_report, spec = ingester.ingest(csv_path)
+    normalizer = LabelNormalizer(dataset_profile=spec.name, unknown_label_policy="mark_unknown")
 
-    directed_idx: dict[tuple[str, int, str, int, str], list[tuple[float | None, str]]] = defaultdict(list)
+    directed_idx: dict[tuple[str, int, str, int, str], list[tuple[int, float | None, str, str]]] = defaultdict(list)
+    total_labeled_records = 0
     if not df_csv.empty and {"src_ip", "dst_ip", "src_port", "dst_port"}.issubset(df_csv.columns):
         ts_sec = (
             timestamps_to_epoch_seconds(df_csv["timestamp_utc"])
@@ -227,40 +235,129 @@ def match_pcap_flows_with_csv_labels(
                 continue
             proto = _norm_proto_label(row.get("protocol", "OTHER"))
             t_val = float(ts_sec[idx_row]) if np.isfinite(ts_sec[idx_row]) else None
-            lbl = str(raw_labels[idx_row]).strip()
-            directed_idx[(src_ip, sp, dst_ip, dp, proto)].append((t_val, lbl))
+            raw_lbl = str(raw_labels[idx_row]).strip()
+            norm_lbl, _ = normalizer.normalize_one(raw_lbl)
+            if norm_lbl == INVALID_LABEL:
+                continue
+            total_labeled_records += 1
+            directed_idx[(src_ip, sp, dst_ip, dp, proto)].append((int(idx_row), t_val, raw_lbl, norm_lbl))
 
     matched_labels: list[str] = []
     matched = 0
     unmatched = 0
+    ambiguous_matches = 0
+    duplicate_candidate_matches = 0
+    forward_matches = 0
+    reverse_matches = 0
+    matched_deltas: list[float] = []
+    used_csv_rows: Counter[int] = Counter()
+
     for flow in flows:
         key_fwd = (flow.src_ip, int(flow.src_port), flow.dst_ip, int(flow.dst_port), flow.protocol)
         key_rev = (flow.dst_ip, int(flow.dst_port), flow.src_ip, int(flow.src_port), flow.protocol)
-        candidates = directed_idx.get(key_fwd) or directed_idx.get(key_rev) or []
-        chosen: str | None = None
-        if candidates:
-            flow_ts = flow.timestamp_utc.timestamp()
-            timed = [(abs(flow_ts - t_val), lbl) for t_val, lbl in candidates if t_val is not None]
-            if timed:
-                best_dt, best_lbl = min(timed, key=lambda x: x[0])
-                if best_dt <= max_time_delta_sec:
-                    chosen = best_lbl
-            else:
-                chosen = candidates[0][1]
-        if chosen is not None:
-            matched += 1
-            matched_labels.append(chosen)
-        else:
+        tagged_candidates: list[tuple[str, int, float | None, str, str]] = [
+            ("forward", *item) for item in directed_idx.get(key_fwd, ())
+        ] + [
+            ("reverse", *item) for item in directed_idx.get(key_rev, ())
+        ]
+
+        if not tagged_candidates:
             unmatched += 1
             matched_labels.append(unmatched_label)
+            continue
+
+        flow_ts = flow.timestamp_utc.timestamp()
+        timed = [
+            (abs(flow_ts - t_val), direction, r_idx, raw_lbl, norm_lbl)
+            for direction, r_idx, t_val, raw_lbl, norm_lbl in tagged_candidates
+            if t_val is not None and abs(flow_ts - t_val) <= max_time_delta_sec
+        ]
+
+        if timed:
+            min_dt = min(item[0] for item in timed)
+            close_pool = [item for item in timed if item[0] <= min_dt + ambiguous_window_sec]
+            distinct_norm = {item[4] for item in close_pool}
+            if len(distinct_norm) > 1:
+                ambiguous_matches += 1
+                matched_labels.append(ambiguous_label)
+                continue
+            # Prefer forward direction when tied within epsilon, else minimum delta
+            best = min(close_pool, key=lambda x: (x[0], 0 if x[1] == "forward" else 1))
+            dt_sec, best_dir, best_idx, best_raw, _ = best
+            if len(close_pool) > 1:
+                duplicate_candidate_matches += 1
+            matched += 1
+            if best_dir == "forward":
+                forward_matches += 1
+            else:
+                reverse_matches += 1
+            matched_deltas.append(float(dt_sec))
+            used_csv_rows[best_idx] += 1
+            matched_labels.append(best_raw)
+            continue
+
+        # Only untimed records exist on disk? Check whether CSV rows had timestamps vs truly untimed.
+        any_csv_has_ts = any(item[2] is not None for item in tagged_candidates)
+        if any_csv_has_ts:
+            # All timed candidates exceeded max_time_delta_sec
+            unmatched += 1
+            matched_labels.append(unmatched_label)
+            continue
+
+        distinct_untimed = {item[4] for item in tagged_candidates}
+        if len(distinct_untimed) > 1:
+            ambiguous_matches += 1
+            matched_labels.append(ambiguous_label)
+            continue
+        best_dir, best_idx, _, best_raw, _ = tagged_candidates[0]
+        if len(tagged_candidates) > 1:
+            duplicate_candidate_matches += 1
+        matched += 1
+        if best_dir == "forward":
+            forward_matches += 1
+        else:
+            reverse_matches += 1
+        used_csv_rows[best_idx] += 1
+        matched_labels.append(best_raw)
+
+    duplicate_csv_row_reuses = sum(1 for cnt in used_csv_rows.values() if cnt > 1)
+    unmatched_csv_records = max(0, total_labeled_records - len(used_csv_rows))
+    norm_after, _, _ = normalizer.normalize_sequence(matched_labels)
+    canonical_dist_after = {c: int(Counter(norm_after).get(c, 0)) for c in CANONICAL_CLASSES}
+    canonical_dist_after[UNKNOWN_LABEL] = int(Counter(norm_after).get(UNKNOWN_LABEL, 0))
+
+    delta_stats: dict[str, float | None]
+    if matched_deltas:
+        arr_dt = np.asarray(matched_deltas, dtype=np.float64)
+        delta_stats = {
+            "min": round(float(np.min(arr_dt)), 6),
+            "median": round(float(np.median(arr_dt)), 6),
+            "mean": round(float(np.mean(arr_dt)), 6),
+            "p95": round(float(np.percentile(arr_dt, 95)), 6),
+            "max": round(float(np.max(arr_dt)), 6),
+        }
+    else:
+        delta_stats = {"min": None, "median": None, "mean": None, "p95": None, "max": None}
 
     return matched_labels, {
         "csv_file": Path(csv_path).name,
+        "csv_total_rows": int(ing_report.total_rows),
+        "total_labeled_records": int(total_labeled_records),
         "total_flows": len(flows),
         "matched_flows": matched,
         "unmatched_flows": unmatched,
+        "unmatched_csv_records": int(unmatched_csv_records),
+        "ambiguous_matches": ambiguous_matches,
+        "duplicate_matches": duplicate_candidate_matches + duplicate_csv_row_reuses,
+        "duplicate_csv_candidate_matches": duplicate_candidate_matches,
+        "duplicate_csv_row_reuses": duplicate_csv_row_reuses,
+        "forward_direction_matches": forward_matches,
+        "reverse_direction_matches": reverse_matches,
+        "time_delta_stats_sec": delta_stats,
         "unmatched_policy_label": unmatched_label,
+        "ambiguous_policy_label": ambiguous_label,
         "raw_label_counts": dict(Counter(matched_labels)),
+        "canonical_class_distribution_after_matching": canonical_dist_after,
     }
 
 

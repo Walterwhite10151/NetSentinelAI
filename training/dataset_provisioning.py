@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,6 +35,8 @@ class ProvisioningDatasetSpec:
     official_urls: tuple[str, ...]
     download_instructions: str
     license_note: str
+    min_required_disk_gb: float = 1.0
+    min_recommended_ram_gb: float = 4.0
     file_aliases: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     notes: tuple[str, ...] = ()
 
@@ -60,6 +66,8 @@ PROVISIONING_CATALOG: dict[str, ProvisioningDatasetSpec] = {
             "into datasets/cic_ids2017/pcaps/ (outside Git)."
         ),
         license_note="Academic/non-commercial research license with citation (Sharafaldin et al., ICISSP 2018).",
+        min_required_disk_gb=55.0,
+        min_recommended_ram_gb=16.0,
         file_aliases={
             "Wednesday-WorkingHours.pcap": ("Wednesday-workingHours.pcap",),
         },
@@ -94,6 +102,8 @@ PROVISIONING_CATALOG: dict[str, ProvisioningDatasetSpec] = {
             "extract all 8 TrafficLabelling CSVs into datasets/cic_ids2017/traffic_labelling_csv/."
         ),
         license_note="Academic/non-commercial research license with citation (Sharafaldin et al., ICISSP 2018).",
+        min_required_disk_gb=1.5,
+        min_recommended_ram_gb=8.0,
         notes=(
             "Byte features reflect L4 payload bytes only (l4_payload_only); cannot reconstruct canonical L3 IP-total bytes.",
             "Retains Source IP, Destination Port, and Timestamp, enabling both Feature 28 and 5-tuple ground-truth labeling of raw PCAPs.",
@@ -125,6 +135,8 @@ PROVISIONING_CATALOG: dict[str, ProvisioningDatasetSpec] = {
             "datasets/cic_ids2017/ml_csv/. Prefer cic_ids2017_pcap + cic_ids2017_traffic_labelling for L3 live parity."
         ),
         license_note="Academic/non-commercial research license with citation (Sharafaldin et al., ICISSP 2018).",
+        min_required_disk_gb=1.0,
+        min_recommended_ram_gb=8.0,
         notes=(
             "Lacks Source IP and Timestamp (src_unique_dst_ports_window unsupported) and uses l4_payload_only bytes.",
         ),
@@ -148,6 +160,8 @@ PROVISIONING_CATALOG: dict[str, ProvisioningDatasetSpec] = {
             "and sync desired day captures into datasets/cse_cic_ids2018/pcaps/ (note: full archive spans hundreds of GB)."
         ),
         license_note="AWS Open Data Sponsorship Program / UNB CSE-CIC-IDS2018 license.",
+        min_required_disk_gb=460.0,
+        min_recommended_ram_gb=16.0,
         notes=(
             "Required if evaluating CSE-CIC-IDS2018 with canonical l3_ip_total live parity instead of L4 CSVs.",
         ),
@@ -183,6 +197,8 @@ PROVISIONING_CATALOG: dict[str, ProvisioningDatasetSpec] = {
             "datasets/cse_cic_ids2018/ml_csv/ --recursive"
         ),
         license_note="AWS Open Data Sponsorship Program / UNB CSE-CIC-IDS2018 license.",
+        min_required_disk_gb=7.0,
+        min_recommended_ram_gb=16.0,
         file_aliases={
             "Thuesday-20-02-2018_TrafficForML_CICFlowMeter.csv": (
                 "Tuesday-20-02-2018_TrafficForML_CICFlowMeter.csv",
@@ -605,3 +621,163 @@ def init_provisioning_layout(datasets_root: str | Path = "datasets") -> Path:
     readme_path = root / "PROVISIONING_README.md"
     readme_path.write_text("\n".join(lines), encoding="utf-8")
     return readme_path
+
+
+@dataclass(frozen=True)
+class StorageBudgetCheck:
+    """Pre-flight disk and host memory verification before downloading CIC datasets."""
+
+    dataset_id: str
+    target_path: str
+    free_disk_gb: float
+    required_disk_gb: float
+    disk_sufficient: bool
+    ram_total_gb: float | None
+    ram_available_gb: float | None
+    recommended_ram_gb: float
+    ram_sufficient: bool | None
+    cpu_logical_count: int | None
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dataset_id": self.dataset_id,
+            "target_path": self.target_path,
+            "free_disk_gb": round(self.free_disk_gb, 2),
+            "required_disk_gb": round(self.required_disk_gb, 2),
+            "disk_sufficient": self.disk_sufficient,
+            "ram_total_gb": round(self.ram_total_gb, 2) if self.ram_total_gb is not None else None,
+            "ram_available_gb": round(self.ram_available_gb, 2) if self.ram_available_gb is not None else None,
+            "recommended_ram_gb": round(self.recommended_ram_gb, 2),
+            "ram_sufficient": self.ram_sufficient,
+            "cpu_logical_count": self.cpu_logical_count,
+            "warnings": list(self.warnings),
+        }
+
+
+def _host_memory_gb() -> tuple[float | None, float | None]:
+    """Read host physical total & available RAM without requiring third-party packages."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            buf = (ctypes.c_ulonglong * 8)()
+            buf[0] = ctypes.sizeof(buf)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(buf):
+                return buf[1] / (1024.0 ** 3), buf[2] / (1024.0 ** 3)
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            vals: dict[str, float] = {}
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].rstrip(":") in {"MemTotal", "MemAvailable"}:
+                    vals[parts[0].rstrip(":")] = float(parts[1]) / (1024.0 ** 2)
+            return vals.get("MemTotal"), vals.get("MemAvailable")
+    except Exception:
+        pass
+    return None, None
+
+
+def check_storage_and_memory_budget(
+    dataset_id: str,
+    datasets_root: str | Path = "datasets",
+    *,
+    required_disk_gb_override: float | None = None,
+) -> StorageBudgetCheck:
+    """Verify free disk space and RAM before attempting dataset acquisition."""
+    spec = validate_requested_dataset_id(dataset_id)
+    target_path = Path(datasets_root) / spec.default_subdir
+    anchor = target_path
+    while not anchor.exists() and anchor != anchor.parent:
+        anchor = anchor.parent
+    usage = shutil.disk_usage(anchor if anchor.exists() else Path("."))
+    free_gb = usage.free / (1024.0 ** 3)
+    req_gb = float(required_disk_gb_override) if required_disk_gb_override is not None else spec.min_required_disk_gb
+    disk_ok = free_gb >= req_gb
+
+    ram_tot, ram_avail = _host_memory_gb()
+    ram_ok = (ram_tot >= spec.min_recommended_ram_gb) if ram_tot is not None else None
+    warnings: list[str] = []
+    if not disk_ok:
+        warnings.append(
+            f"Insufficient free disk space at '{target_path}' ({free_gb:.2f} GB free < {req_gb:.2f} GB required)."
+        )
+    if ram_ok is False:
+        warnings.append(
+            f"Host RAM ({ram_tot:.2f} GB total, {ram_avail:.2f} GB available) is below recommended "
+            f"{spec.min_recommended_ram_gb:.2f} GB for full-scale {spec.dataset_id}; bounded/chunked sampling required."
+        )
+
+    return StorageBudgetCheck(
+        dataset_id=spec.dataset_id,
+        target_path=str(target_path),
+        free_disk_gb=free_gb,
+        required_disk_gb=req_gb,
+        disk_sufficient=disk_ok,
+        ram_total_gb=ram_tot,
+        ram_available_gb=ram_avail,
+        recommended_ram_gb=spec.min_recommended_ram_gb,
+        ram_sufficient=ram_ok,
+        cpu_logical_count=os.cpu_count(),
+        warnings=warnings,
+    )
+
+
+def inspect_cse_cic_ids2018_s3_objects(
+    prefix: str = "Processed Traffic Data for ML Algorithms/",
+    *,
+    max_keys: int = 50,
+    timeout_sec: float = 15.0,
+) -> dict[str, Any]:
+    """Query the official public AWS S3 endpoint for CSE-CIC-IDS2018 key names and byte sizes."""
+    url = (
+        "https://cse-cic-ids2018.s3.ca-central-1.amazonaws.com/?list-type=2"
+        f"&max-keys={int(max_keys)}&prefix={urllib.parse.quote(prefix)}"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "NetSentinelAI/2.0"})
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        xml_bytes = resp.read()
+    root = ET.fromstring(xml_bytes)
+    ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+    objects: list[dict[str, Any]] = []
+    total_bytes = 0
+    for node in root.findall("s3:Contents", ns):
+        key_el = node.find("s3:Key", ns)
+        size_el = node.find("s3:Size", ns)
+        if key_el is None or size_el is None or not key_el.text:
+            continue
+        sz = int(size_el.text or 0)
+        total_bytes += sz
+        objects.append({"key": key_el.text, "size_bytes": sz, "size_mb": round(sz / (1024.0 ** 2), 2)})
+    return {
+        "bucket": "s3://cse-cic-ids2018/",
+        "region": "ca-central-1",
+        "prefix": prefix,
+        "object_count": len(objects),
+        "total_bytes": total_bytes,
+        "total_gb": round(total_bytes / (1024.0 ** 3), 2),
+        "objects": objects,
+    }
+
+
+def probe_official_dataset_sources(timeout_sec: float = 12.0) -> dict[str, Any]:
+    """Check HTTP reachability of official UNB CIC-IDS2017 and AWS CSE-CIC-IDS2018 endpoints."""
+    endpoints = {
+        "cic_ids2017_landing": "https://www.unb.ca/cic/datasets/ids-2017.html",
+        "cic_ids2017_download_host": "http://cicresearch.ca/CICDataset/CIC-IDS-2017/",
+        "cse_cic_ids2018_s3_root": "https://cse-cic-ids2018.s3.ca-central-1.amazonaws.com/?list-type=2&delimiter=/&max-keys=10",
+    }
+    results: dict[str, dict[str, Any]] = {}
+    for name, url in endpoints.items():
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "NetSentinelAI/2.0"})
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                results[name] = {"url": url, "reachable": True, "http_status": int(resp.status)}
+        except Exception as exc:
+            results[name] = {
+                "url": url,
+                "reachable": False,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            }
+    return results
