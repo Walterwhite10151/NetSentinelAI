@@ -143,6 +143,7 @@ class TrainingPipelineConfig:
     threshold: ThresholdOptimizationConfig = field(default_factory=ThresholdOptimizationConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     export: ArtifactExportConfig = field(default_factory=ArtifactExportConfig)
+    require_l3_byte_parity: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -174,6 +175,7 @@ class TrainingPipelineConfig:
             threshold=ThresholdOptimizationConfig(**data.get("threshold", {})),
             evaluation=EvaluationConfig(**data.get("evaluation", {})),
             export=ArtifactExportConfig(**data.get("export", {})),
+            require_l3_byte_parity=bool(data.get("require_l3_byte_parity", False)),
         )
 
     @classmethod

@@ -363,6 +363,8 @@ class ModelBundleMetadata(BaseModel):
     training_provenance: dict[str, Any] = Field(default_factory=dict)
     has_preprocessing_bundle: bool = False
     preprocessing_config: dict[str, Any] | None = None
+    byte_semantics: str = "unknown"
+    feature_definition: dict[str, Any] = Field(default_factory=dict)
     known_limitations: dict[str, Any] = Field(default_factory=dict)
     validation_metrics: dict[str, ModelValidationMetrics] = Field(default_factory=dict)
 

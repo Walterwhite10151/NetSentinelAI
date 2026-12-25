@@ -41,6 +41,7 @@ from detection.model_manager import (
 from detection.pipeline import AlertDeduplicator, CaptureState, NetSentinelPipeline, PipelineBatchOutput
 from detection.schema import (
     ATTACK_ONLY_CLASSES,
+    CANONICAL_BYTE_SEMANTICS,
     CANONICAL_CLASSES,
     CANONICAL_FEATURE_NAMES,
     CANONICAL_FEATURE_SPECS,
@@ -48,10 +49,13 @@ from detection.schema import (
     SCHEMA_VERSION,
     UNKNOWN_ATTACK_LABEL,
     AttackCategory,
+    FeatureCompatibilityError,
     RecommendedAction,
     SchemaValidationError,
     Severity,
     Verdict,
+    build_canonical_feature_definition,
+    verify_feature_definition_compatibility,
 )
 
 __all__ = [
@@ -60,6 +64,7 @@ __all__ = [
     "AlertDeduplicator",
     "BaselineAssessment",
     "BatchDetectionReport",
+    "CANONICAL_BYTE_SEMANTICS",
     "CANONICAL_CLASSES",
     "CANONICAL_FEATURE_NAMES",
     "CANONICAL_FEATURE_SPECS",
@@ -75,6 +80,7 @@ __all__ = [
     "DetectionResult",
     "DeviceProfileSummary",
     "EvaluatorProtocol",
+    "FeatureCompatibilityError",
     "FeatureContribution",
     "FlowDecisionOutput",
     "FlowMetadata",
@@ -107,4 +113,6 @@ __all__ = [
     "TrainingConfig",
     "UNKNOWN_ATTACK_LABEL",
     "Verdict",
+    "build_canonical_feature_definition",
+    "verify_feature_definition_compatibility",
 ]

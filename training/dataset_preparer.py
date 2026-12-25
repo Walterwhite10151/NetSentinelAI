@@ -30,10 +30,13 @@ import numpy as np
 import pandas as pd
 
 from data_pipeline._schema_bridge import (
+    CANONICAL_BYTE_SEMANTICS,
     CANONICAL_CLASSES,
     CANONICAL_FEATURE_NAMES,
     CANONICAL_SCHEMA_HASH,
+    FeatureCompatibilityError,
     SCHEMA_VERSION,
+    build_canonical_feature_definition,
 )
 from data_pipeline.config import (
     FeatureEngineeringConfig,
@@ -46,11 +49,16 @@ from data_pipeline.config import (
 from data_pipeline.data_validation import validate_canonical_matrix
 from data_pipeline.dataset_registry import DatasetSpec, resolve_dataset_spec
 from data_pipeline.distribution_monitor import DataQualityMonitor
-from data_pipeline.feature_engineering import FeatureEngineer, timestamps_to_epoch_seconds
+from data_pipeline.feature_engineering import (
+    FeatureEngineer,
+    extract_raw_flows_from_pcap,
+    timestamps_to_epoch_seconds,
+)
 from data_pipeline.ingestion import CSVIngestionEngine, _detect_encoding, _resolve_input_files
 from data_pipeline.label_mapping import INVALID_LABEL, UNKNOWN_LABEL, LabelNormalizer
 from data_pipeline.ood_reference import build_ood_reference
 from data_pipeline.preprocessing import FlowPreprocessor
+from detection.contracts import FlowMetadata, RawNetworkFlow
 from training.split_manager import LeakageAuditReport, audit_cross_split_leakage
 
 PREPARATION_SOFTWARE_VERSION = "2.0.0-takeover-1"
@@ -99,6 +107,7 @@ class DatasetPreparationConfig:
     scaling_strategy: Literal["none", "standard", "robust", "minmax"] = "none"
     unsupported_window_policy: Literal["mark_unsupported", "reject", "impute_constant_1"] = "mark_unsupported"
     window_seconds: float = 60.0
+    require_l3_byte_parity: bool = False
 
     def __post_init__(self) -> None:
         total = self.train_ratio + self.val_ratio + self.test_ratio
@@ -518,6 +527,13 @@ class ReproducibleDatasetPreparer:
             raise ValueError(
                 f"Zero usable rows ingested from {[f.name for f in resolved_files]}. Warnings: {ing_report.warnings}"
             )
+        if cfg.require_l3_byte_parity and spec.byte_semantics != CANONICAL_BYTE_SEMANTICS:
+            raise FeatureCompatibilityError(
+                f"Dataset profile '{spec.name}' uses byte_semantics='{spec.byte_semantics}', "
+                f"which does not match canonical live collector '{CANONICAL_BYTE_SEMANTICS}'. "
+                "Do not mix L3 IP total bytes with L4 payload bytes when require_l3_byte_parity=True; "
+                "use prepare_from_pcap() or prepare_from_flows() for exact L3 parity."
+            )
 
         # 2. Label normalization preserving unknown attacks as UNKNOWN (never NORMAL)
         normalizer = LabelNormalizer(
@@ -563,6 +579,190 @@ class ReproducibleDatasetPreparer:
             if "timestamp_utc" in df_feat.columns
             else np.full(len(df_feat), np.nan, dtype=np.float64)
         )
+        protos_arr = (
+            df_feat["protocol"].astype(str).to_numpy()
+            if "protocol" in df_feat.columns
+            else None
+        )
+        source_files_meta = [
+            {"filename": f.name, "encoding": file_encodings.get(f.name)}
+            for f in resolved_files
+        ]
+        return self._finalize_prepared_arrays(
+            out_dir=out_dir,
+            spec=spec,
+            fe_cfg=fe_cfg,
+            X_all=X_all,
+            norm_arr=norm_arr,
+            orig_lbl_arr=orig_lbl_arr,
+            src_file_arr=src_file_arr,
+            ts_sec_arr=ts_sec_arr,
+            protos_arr=protos_arr,
+            source_files_meta=source_files_meta,
+            ing_report_dict=ing_report.to_dict(),
+            lbl_report_dict=lbl_report.to_dict(),
+            feat_report=feat_report,
+            raw_rows_ingested=int(ing_report.total_rows),
+            rejected_during_ingestion=int(ing_report.rejected_rows),
+            invalid_label_removed=invalid_label_removed,
+            warnings=warnings,
+            feature_source=f"csv:{spec.name}",
+            is_synthetic_fixture=is_synthetic_fixture,
+        )
+
+    def prepare_from_flows(
+        self,
+        flows: Sequence[RawNetworkFlow],
+        output_dir: str | Path,
+        *,
+        labels: Sequence[str] | None = None,
+        source_name: str = "pcap_flows",
+        is_synthetic_fixture: bool = False,
+    ) -> PreparationArtifacts:
+        """Prepare deterministic L3-ip-total splits directly from RawNetworkFlow records.
+
+        Uses the exact same FeatureEngineer.transform_raw_flows() contract as the live
+        detection pipeline so training and live inference share identical L3 byte semantics.
+        """
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg = self.config
+        warnings: list[str] = []
+
+        if not flows:
+            raise ValueError("prepare_from_flows requires at least one RawNetworkFlow record.")
+        if labels is not None and len(labels) != len(flows):
+            raise ValueError(
+                f"Length mismatch: got {len(labels)} labels for {len(flows)} flows."
+            )
+
+        spec = resolve_dataset_spec("pcap_replay")
+        raw_labels = list(labels) if labels is not None else ["NORMAL"] * len(flows)
+
+        normalizer = LabelNormalizer(
+            dataset_profile="canonical",
+            unknown_label_policy="mark_unknown",
+        )
+        norm_labels, _, lbl_report = normalizer.normalize_sequence(raw_labels)
+        warnings.extend(lbl_report.warnings)
+
+        valid_lbl_mask = np.asarray([lbl != INVALID_LABEL for lbl in norm_labels], dtype=bool)
+        invalid_label_removed = int(np.sum(~valid_lbl_mask))
+        valid_flows = [flow for flow, keep in zip(flows, valid_lbl_mask) if keep]
+        if not valid_flows:
+            raise ValueError("Zero valid flows remained after label normalization.")
+
+        norm_arr = np.asarray([lbl for lbl, keep in zip(norm_labels, valid_lbl_mask) if keep], dtype=object)
+        orig_lbl_arr = np.asarray(
+            [str(lbl) for lbl, keep in zip(raw_labels, valid_lbl_mask) if keep],
+            dtype=object,
+        )
+
+        fe_cfg = FeatureEngineeringConfig(
+            window_seconds=cfg.window_seconds,
+            unsupported_window_policy=cfg.unsupported_window_policy,
+        )
+        engineer = FeatureEngineer(config=fe_cfg)
+        X_all, flow_metas, feat_report = engineer.transform_raw_flows(valid_flows)
+        warnings.extend(feat_report.warnings)
+
+        ts_sec_arr = np.asarray(
+            [
+                float(meta.timestamp_utc.timestamp()) if meta.timestamp_utc is not None else float("nan")
+                for meta in flow_metas
+            ],
+            dtype=np.float64,
+        )
+        protos_arr = np.asarray([str(meta.protocol) for meta in flow_metas], dtype=object)
+        src_file_arr = np.full(len(valid_flows), str(source_name), dtype=object)
+        ing_report_dict = {
+            "source_type": "raw_flows",
+            "source_name": str(source_name),
+            "dataset_profile": spec.name,
+            "byte_semantics": spec.byte_semantics,
+            "total_rows": int(len(flows)),
+            "rejected_rows": 0,
+            "warnings": [],
+        }
+
+        return self._finalize_prepared_arrays(
+            out_dir=out_dir,
+            spec=spec,
+            fe_cfg=fe_cfg,
+            X_all=X_all,
+            norm_arr=norm_arr,
+            orig_lbl_arr=orig_lbl_arr,
+            src_file_arr=src_file_arr,
+            ts_sec_arr=ts_sec_arr,
+            protos_arr=protos_arr,
+            source_files_meta=[{"filename": str(source_name), "encoding": "binary_flow_records"}],
+            ing_report_dict=ing_report_dict,
+            lbl_report_dict=lbl_report.to_dict(),
+            feat_report=feat_report,
+            raw_rows_ingested=int(len(flows)),
+            rejected_during_ingestion=0,
+            invalid_label_removed=invalid_label_removed,
+            warnings=warnings,
+            feature_source=f"raw_flows:{spec.name}",
+            is_synthetic_fixture=is_synthetic_fixture,
+        )
+
+    def prepare_from_pcap(
+        self,
+        pcap_path: str | Path,
+        output_dir: str | Path,
+        *,
+        flow_labels: Sequence[str] | str | None = None,
+        idle_timeout_sec: float = 60.0,
+        max_packets: int | None = None,
+        is_synthetic_fixture: bool = False,
+    ) -> PreparationArtifacts:
+        """Extract flows from a PCAP via FlowAggregator and prepare canonical L3 splits."""
+        pcap_file = Path(pcap_path)
+        flows = extract_raw_flows_from_pcap(
+            pcap_file,
+            idle_timeout_sec=idle_timeout_sec,
+            max_packets=max_packets,
+        )
+        resolved_labels: list[str] | None
+        if flow_labels is None:
+            resolved_labels = None
+        elif isinstance(flow_labels, str):
+            resolved_labels = [flow_labels] * len(flows)
+        else:
+            resolved_labels = [str(lbl) for lbl in flow_labels]
+        return self.prepare_from_flows(
+            flows=flows,
+            output_dir=output_dir,
+            labels=resolved_labels,
+            source_name=pcap_file.name,
+            is_synthetic_fixture=is_synthetic_fixture,
+        )
+
+    def _finalize_prepared_arrays(
+        self,
+        *,
+        out_dir: Path,
+        spec: DatasetSpec,
+        fe_cfg: FeatureEngineeringConfig,
+        X_all: np.ndarray,
+        norm_arr: np.ndarray,
+        orig_lbl_arr: np.ndarray,
+        src_file_arr: np.ndarray,
+        ts_sec_arr: np.ndarray,
+        protos_arr: np.ndarray | None,
+        source_files_meta: list[dict[str, Any]],
+        ing_report_dict: dict[str, Any],
+        lbl_report_dict: dict[str, Any],
+        feat_report: Any,
+        raw_rows_ingested: int,
+        rejected_during_ingestion: int,
+        invalid_label_removed: int,
+        warnings: list[str],
+        feature_source: str,
+        is_synthetic_fixture: bool,
+    ) -> PreparationArtifacts:
+        cfg = self.config
 
         # Validate stateless per-row structural validity ONLY (NEVER fit scaling before split!)
         stateless_cfg = PreprocessingConfig(
@@ -580,11 +780,7 @@ class ReproducibleDatasetPreparer:
         orig_clean = orig_lbl_arr[clean_kept_mask]
         src_clean = src_file_arr[clean_kept_mask]
         ts_clean = ts_sec_arr[clean_kept_mask]
-        protos_clean = (
-            df_feat["protocol"].astype(str).to_numpy()[clean_kept_mask]
-            if "protocol" in df_feat.columns
-            else None
-        )
+        protos_clean = protos_arr[clean_kept_mask] if protos_arr is not None else None
 
         # 4. Separate UNKNOWN/OOD labels BEFORE supervised deduplication & splitting
         unknown_mask = np.asarray([str(lbl) == UNKNOWN_LABEL for lbl in norm_clean], dtype=bool)
@@ -751,8 +947,8 @@ class ReproducibleDatasetPreparer:
         }
 
         row_funnel = {
-            "raw_rows_ingested": int(ing_report.total_rows),
-            "rejected_during_ingestion": int(ing_report.rejected_rows),
+            "raw_rows_ingested": int(raw_rows_ingested),
+            "rejected_during_ingestion": int(rejected_during_ingestion),
             "invalid_label_rows_removed": invalid_label_removed,
             "invalid_feature_rows_removed": invalid_feature_rows_removed,
             "unknown_ood_rows_separated": int(len(X_unknown_proc)),
@@ -770,6 +966,11 @@ class ReproducibleDatasetPreparer:
         }
 
         cfg_path = cfg.save_json(out_dir / "preparation_config.json")
+        feature_definition = build_canonical_feature_definition(
+            byte_semantics=spec.byte_semantics,
+            feature_source=feature_source,
+            scaling_strategy=cfg.scaling_strategy,
+        )
 
         manifest = {
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -781,10 +982,7 @@ class ReproducibleDatasetPreparer:
             "canonical_classes": list(CANONICAL_CLASSES),
             "dataset_identity": cfg.dataset_identity,
             "dataset_profile": spec.name,
-            "source_files": [
-                {"filename": f.name, "encoding": file_encodings.get(f.name)}
-                for f in resolved_files
-            ],
+            "source_files": source_files_meta,
             "row_counts": row_funnel,
             "label_distribution": {
                 "train": _class_dist(y_train),
@@ -809,6 +1007,7 @@ class ReproducibleDatasetPreparer:
                 "affected_strata_count": len(split_meta["affected_strata"]),
             },
             "byte_semantics": spec.byte_semantics,
+            "feature_definition": feature_definition,
             "feature_compatibility": feature_compatibility,
             "feature_compatibility_notes": list(spec.notes),
             "warnings": warnings,
@@ -825,10 +1024,10 @@ class ReproducibleDatasetPreparer:
             "real_data_note": (
                 "Generated from synthetic fixture inputs; does NOT constitute real CIC-IDS2017 validation."
                 if is_synthetic_fixture
-                else "Generated from supplied CSV input files."
+                else f"Generated from supplied {feature_source} inputs."
             ),
-            "ingestion_report": ing_report.to_dict(),
-            "label_report": lbl_report.to_dict(),
+            "ingestion_report": ing_report_dict,
+            "label_report": lbl_report_dict,
             "feature_engineering_report": feat_report.to_dict(),
             "stateless_cleaning_report": clean_report.to_dict(),
             "pre_split_validation": pre_split_val.to_dict(),

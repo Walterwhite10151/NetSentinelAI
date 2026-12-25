@@ -12,6 +12,11 @@ from typing import Any
 from data_pipeline.ood_reference import OODReferenceArtifact
 from detection.contracts import ModelValidationMetrics
 from detection.model_manager import OODReferenceStats
+from detection.schema import (
+    CANONICAL_BYTE_SEMANTICS,
+    FeatureCompatibilityError,
+    build_canonical_feature_definition,
+)
 from training.artifact_exporter import BundleExportResult, export_model_bundle
 from training.config import TrainingPipelineConfig
 from training.dataset_loader import PreparedDatasetSplits, load_prepared_splits
@@ -67,6 +72,22 @@ class TrainingPipeline:
         """Execute full training, validation-only tuning, untouched test eval, and export."""
         t0 = time.perf_counter()
 
+        resolved_bs = str(splits.byte_semantics or "unknown").strip()
+        if self.config.require_l3_byte_parity and resolved_bs != CANONICAL_BYTE_SEMANTICS:
+            raise FeatureCompatibilityError(
+                f"TrainingPipeline requires canonical '{CANONICAL_BYTE_SEMANTICS}' byte_semantics "
+                f"for live/training parity, got '{resolved_bs}' (dataset_source={splits.dataset_source!r})."
+            )
+        manifest_fd = (
+            dict(splits.manifest["feature_definition"])
+            if isinstance(splits.manifest, dict) and isinstance(splits.manifest.get("feature_definition"), dict)
+            else None
+        )
+        feature_def = manifest_fd or build_canonical_feature_definition(
+            byte_semantics=resolved_bs,
+            feature_source=f"training:{splits.dataset_source}",
+        )
+
         # 1. Cross-split duplicate/leakage audit
         leakage_audit = audit_cross_split_leakage(
             X_train=splits.X_train,
@@ -88,6 +109,15 @@ class TrainingPipeline:
             n_calibration_bins=self.config.evaluation.n_calibration_bins,
         )
         manager = trained.model_manager
+        manager.byte_semantics = resolved_bs
+        manager.feature_definition = feature_def
+        manager.training_provenance.update(
+            {
+                "dataset_source": splits.dataset_source,
+                "byte_semantics": resolved_bs,
+                "feature_definition": feature_def,
+            }
+        )
 
         # Optional cross-check with Krish's data_pipeline OOD artifact if present
         ood_compat_note = "Fitted via detection.model_manager.OODReferenceStats.fit() on training split."
@@ -148,7 +178,8 @@ class TrainingPipeline:
 
         trained_meta = trained.to_metadata_dict()
         trained_meta["dataset_source"] = splits.dataset_source
-        trained_meta["byte_semantics"] = splits.byte_semantics
+        trained_meta["byte_semantics"] = resolved_bs
+        trained_meta["feature_definition"] = feature_def
         trained_meta["ood_compatibility_note"] = ood_compat_note
         trained_meta["split_audits"] = {k: v.to_dict() for k, v in splits.audits.items()}
         trained_meta["leakage_audit"] = leakage_audit.to_dict()
@@ -166,7 +197,8 @@ class TrainingPipeline:
             "threshold_sweep.json": policy_opt.to_dict(),
             "ood_reference_metadata.json": {
                 "dataset_source": splits.dataset_source,
-                "byte_semantics": splits.byte_semantics,
+                "byte_semantics": resolved_bs,
+                "feature_definition": feature_def,
                 "class_counts": trained.ood_class_counts,
                 "compatibility_note": ood_compat_note,
             },
@@ -192,7 +224,7 @@ class TrainingPipeline:
             trained_metadata=trained_meta,
             total_pipeline_seconds=time.perf_counter() - t0,
             dataset_source=splits.dataset_source,
-            byte_semantics=splits.byte_semantics,
+            byte_semantics=resolved_bs,
         )
         (Path(export_res.bundle_dir) / "run_summary.json").write_text(
             json.dumps(summary.to_dict(), indent=2), encoding="utf-8"

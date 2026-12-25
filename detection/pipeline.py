@@ -43,12 +43,15 @@ from detection.model_manager import (
     ModelManager,
 )
 from detection.schema import (
+    CANONICAL_BYTE_SEMANTICS,
     CANONICAL_SCHEMA_HASH,
+    FeatureCompatibilityError,
     RecommendedAction,
     SCHEMA_VERSION,
     SchemaValidationError,
     Severity,
     Verdict,
+    verify_feature_definition_compatibility,
     verify_schema_compatibility,
 )
 
@@ -176,6 +179,7 @@ class NetSentinelPipeline:
         model_bundle_dir: str | Path | None = None,
         auto_discover_models: bool = False,
         verify_checksums: bool = True,
+        strict_feature_parity: bool = False,
         detection_engine: DetectionEngine | None = None,
         dashboard_consumers: Sequence[DashboardConsumerProtocol] | None = None,
         dedup_window_seconds: float = 120.0,
@@ -186,6 +190,7 @@ class NetSentinelPipeline:
     ) -> None:
         self.collector = collector
         self.baseline_tracker = baseline_tracker
+        self.strict_feature_parity = bool(strict_feature_parity)
         self.dashboard_consumers: list[DashboardConsumerProtocol] = list(dashboard_consumers or ())
         self.deduplicator = AlertDeduplicator(
             dedup_window_seconds=dedup_window_seconds,
@@ -193,12 +198,24 @@ class NetSentinelPipeline:
         )
 
         self._model_load_error: str | None = None
+        expected_bs = CANONICAL_BYTE_SEMANTICS if self.strict_feature_parity else None
         if model_manager is not None:
+            if self.strict_feature_parity:
+                verify_feature_definition_compatibility(
+                    getattr(model_manager, "feature_definition", None),
+                    manifest_byte_semantics=getattr(model_manager, "byte_semantics", None)
+                    or model_manager.training_provenance.get("byte_semantics"),
+                    expected_byte_semantics=CANONICAL_BYTE_SEMANTICS,
+                    strict=True,
+                )
             self.model_manager: ModelManager | None = model_manager
         elif model_bundle_dir is not None:
             try:
                 self.model_manager = ModelManager.load_bundle(
-                    model_bundle_dir, verify_checksums=verify_checksums
+                    model_bundle_dir,
+                    verify_checksums=verify_checksums,
+                    expected_byte_semantics=expected_bs,
+                    strict_feature_parity=self.strict_feature_parity,
                 )
             except (ModelIntegrityError, SchemaValidationError, OSError, ValueError) as exc:
                 self._model_load_error = f"Model bundle load failed ({model_bundle_dir}): {exc}"
@@ -207,7 +224,9 @@ class NetSentinelPipeline:
         elif auto_discover_models:
             try:
                 self.model_manager = ModelManager.load_preferred_bundle(
-                    verify_checksums=verify_checksums
+                    verify_checksums=verify_checksums,
+                    expected_byte_semantics=expected_bs,
+                    strict_feature_parity=self.strict_feature_parity,
                 )
             except (ModelIntegrityError, SchemaValidationError, OSError, ValueError) as exc:
                 self._model_load_error = f"No usable discovered model bundle: {exc}"
@@ -309,7 +328,11 @@ class NetSentinelPipeline:
                 "model_byte_semantics": None,
                 "warning": None,
             }
-        raw_model_bs = self.model_manager.training_provenance.get("byte_semantics")
+        raw_model_bs = (
+            getattr(self.model_manager, "byte_semantics", None)
+            if getattr(self.model_manager, "byte_semantics", None) not in (None, "unknown")
+            else self.model_manager.training_provenance.get("byte_semantics")
+        )
         model_bs = str(raw_model_bs).strip() if raw_model_bs else None
         if model_bs == "l3_ip_total":
             return {

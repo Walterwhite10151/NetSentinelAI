@@ -73,3 +73,34 @@ def test_manifest_contains_expected_slots_and_class_mappings(
         "xgb_multiclass",
     }
     assert "decision_policy" in manifest
+    assert "byte_semantics" in manifest
+    assert "feature_definition" in manifest
+
+
+def test_export_bundle_rejects_mismatched_byte_semantics_when_strict(
+    trained_model_manager: ModelManager, tmp_path: Path
+):
+    from detection.schema import FeatureCompatibilityError, build_canonical_feature_definition
+
+    trained_model_manager.byte_semantics = "l4_payload_only"
+    trained_model_manager.feature_definition = build_canonical_feature_definition(
+        byte_semantics="l4_payload_only",
+        feature_source="training:cic_ids2017_ml_csv",
+    )
+    cfg = ArtifactExportConfig(
+        output_root=str(tmp_path),
+        candidate_name="cand_l4",
+        bundle_version="2.0.0-l4",
+    )
+    res = export_model_bundle(trained_model_manager, config=cfg)
+
+    with pytest.raises(FeatureCompatibilityError, match="l3_ip_total"):
+        ModelManager.load_bundle(res.bundle_dir, strict_feature_parity=True)
+
+    with pytest.raises(FeatureCompatibilityError, match="l4_payload_only"):
+        ModelManager.load_bundle(res.bundle_dir, expected_byte_semantics="l3_ip_total")
+
+    loaded_relaxed = ModelManager.load_bundle(res.bundle_dir, strict_feature_parity=False)
+    meta = loaded_relaxed.get_bundle_metadata()
+    assert meta.byte_semantics == "l4_payload_only"
+    assert meta.feature_definition.get("byte_semantics") == "l4_payload_only"

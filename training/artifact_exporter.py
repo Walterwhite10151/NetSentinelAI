@@ -53,6 +53,23 @@ def verify_exported_bundle(
 ) -> ModelManager:
     """Load bundle through the actual ModelManager and validate shapes, probabilities, and parity."""
     reloaded = ModelManager.load_bundle(bundle_dir, verify_checksums=verify_checksums)
+    reloaded_meta = reloaded.get_bundle_metadata()
+    assert reloaded_meta.schema_version == SCHEMA_VERSION, (
+        f"Schema version mismatch on reload: {reloaded_meta.schema_version!r} != {SCHEMA_VERSION!r}"
+    )
+    assert reloaded_meta.schema_hash == CANONICAL_SCHEMA_HASH, (
+        f"Schema hash mismatch on reload: {reloaded_meta.schema_hash!r} != {CANONICAL_SCHEMA_HASH!r}"
+    )
+    assert tuple(reloaded_meta.classes) == CANONICAL_CLASSES, (
+        f"Class mapping mismatch on reload: {reloaded_meta.classes!r} != {CANONICAL_CLASSES!r}"
+    )
+    if reference_manager is not None:
+        assert reloaded.byte_semantics == reference_manager.byte_semantics, (
+            f"byte_semantics mismatch on reload: {reloaded.byte_semantics!r} != {reference_manager.byte_semantics!r}"
+        )
+        assert reloaded.feature_definition.get("byte_semantics") == reloaded.byte_semantics, (
+            "Reloaded feature_definition.byte_semantics does not match bundle byte_semantics."
+        )
     if X_sample is not None and X_sample.shape[0] > 0:
         preds = reloaded.predict_raw(X_sample, check_bounds=False)
         n = X_sample.shape[0]

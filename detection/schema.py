@@ -5,16 +5,27 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from enum import Enum
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
 SCHEMA_VERSION = "2.0.0"
+CANONICAL_BYTE_SEMANTICS = "l3_ip_total"
+SUPPORTED_BYTE_SEMANTICS: tuple[str, ...] = (
+    "l3_ip_total",
+    "l4_payload_only",
+    "extractor_specific",
+    "unknown",
+)
 
 
 class SchemaValidationError(ValueError):
     """Raised when an input feature batch violates FEATURE_SCHEMA.md."""
+
+
+class FeatureCompatibilityError(SchemaValidationError):
+    """Raised when model bundle or dataset feature definitions are incompatible with live parity."""
 
 
 class AttackCategory(str, Enum):
@@ -245,6 +256,77 @@ def verify_schema_compatibility(schema_version: str, schema_hash: str) -> None:
         raise SchemaValidationError(
             f"Schema hash mismatch: expected {CANONICAL_SCHEMA_HASH}, got {schema_hash}."
         )
+
+
+def build_canonical_feature_definition(
+    *,
+    byte_semantics: str = CANONICAL_BYTE_SEMANTICS,
+    feature_source: str = "live_collector",
+    scaling_strategy: str = "none",
+) -> dict[str, Any]:
+    """Build explicit feature-definition provenance metadata for manifests and bundles."""
+    clean_bs = str(byte_semantics or "unknown").strip()
+    byte_desc_map = {
+        "l3_ip_total": "L3 IP total bytes (IP header + L4 transport header + L4 payload, excluding L2 framing).",
+        "l4_payload_only": "L4 transport payload bytes only (excludes L3 IP and L4 transport headers).",
+        "extractor_specific": "Extractor-specific flow byte accounting.",
+        "unknown": "Unspecified byte accounting semantics.",
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "schema_hash": CANONICAL_SCHEMA_HASH,
+        "feature_count": len(CANONICAL_FEATURE_NAMES),
+        "feature_names": list(CANONICAL_FEATURE_NAMES),
+        "byte_semantics": clean_bs,
+        "byte_definition": byte_desc_map.get(clean_bs, f"Custom byte semantics: {clean_bs}"),
+        "window_definition": (
+            "Rolling 60s distinct dst_port count per src_ip on confirmed forward TCP/UDP flows; "
+            "NaN/unsupported when src_ip, dst_port, or timestamp is unavailable."
+        ),
+        "scaling_strategy": str(scaling_strategy or "none"),
+        "feature_source": str(feature_source or "unknown"),
+    }
+
+
+def verify_feature_definition_compatibility(
+    feature_definition: Mapping[str, Any] | None,
+    *,
+    manifest_byte_semantics: str | None = None,
+    expected_byte_semantics: str | None = None,
+    strict: bool = False,
+) -> str:
+    """Validate feature-definition metadata and return resolved byte_semantics."""
+    def_bs: str | None = None
+    if feature_definition is not None:
+        if not isinstance(feature_definition, Mapping):
+            raise FeatureCompatibilityError("feature_definition metadata must be a mapping.")
+        fd_ver = feature_definition.get("schema_version")
+        fd_hash = feature_definition.get("schema_hash")
+        if fd_ver is not None and fd_hash is not None:
+            verify_schema_compatibility(str(fd_ver), str(fd_hash))
+        fd_feats = feature_definition.get("feature_names")
+        if fd_feats is not None and tuple(fd_feats) != CANONICAL_FEATURE_NAMES:
+            raise FeatureCompatibilityError(
+                "feature_definition.feature_names does not match canonical 28-feature ordering."
+            )
+        raw_fd_bs = feature_definition.get("byte_semantics")
+        if raw_fd_bs is not None:
+            def_bs = str(raw_fd_bs).strip()
+
+    man_bs = str(manifest_byte_semantics).strip() if manifest_byte_semantics else None
+    if def_bs and man_bs and def_bs != man_bs:
+        raise FeatureCompatibilityError(
+            f"Inconsistent bundle byte_semantics: manifest='{man_bs}' vs feature_definition='{def_bs}'."
+        )
+
+    resolved_bs = man_bs or def_bs or "unknown"
+    target_bs = expected_byte_semantics or (CANONICAL_BYTE_SEMANTICS if strict else None)
+    if target_bs is not None and resolved_bs != target_bs:
+        raise FeatureCompatibilityError(
+            f"Incompatible feature byte_semantics: expected '{target_bs}' for live/training parity, "
+            f"got '{resolved_bs}'. Do not mix L3 IP total bytes with L4 payload bytes."
+        )
+    return resolved_bs
 
 
 def format_class_probabilities(probs: Iterable[float], classes: Sequence[str] = CANONICAL_CLASSES) -> dict[str, float]:

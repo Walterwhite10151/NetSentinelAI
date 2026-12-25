@@ -25,12 +25,16 @@ from xgboost import XGBClassifier
 
 from detection.contracts import DecisionPolicy, ModelBundleMetadata, ModelValidationMetrics
 from detection.schema import (
+    CANONICAL_BYTE_SEMANTICS,
     CANONICAL_CLASSES,
     CANONICAL_FEATURE_NAMES,
     CANONICAL_SCHEMA_HASH,
     SCHEMA_VERSION,
+    FeatureCompatibilityError,
     SchemaValidationError,
+    build_canonical_feature_definition,
     validate_feature_matrix,
+    verify_feature_definition_compatibility,
     verify_schema_compatibility,
 )
 
@@ -486,6 +490,8 @@ class ModelManager:
         training_provenance: dict[str, Any] | None = None,
         preprocessing_metadata: dict[str, Any] | None = None,
         known_limitations: dict[str, Any] | None = None,
+        byte_semantics: str | None = None,
+        feature_definition: dict[str, Any] | None = None,
     ) -> None:
         self.bundle_version = bundle_version
         self.rf_binary = rf_binary
@@ -510,6 +516,23 @@ class ModelManager:
         self.training_provenance = training_provenance or {}
         self.preprocessing_metadata = preprocessing_metadata
         self.known_limitations = dict(known_limitations) if known_limitations is not None else dict(KNOWN_DATASET_LIMITATIONS)
+        resolved_bs = byte_semantics or self.training_provenance.get("byte_semantics") or (
+            feature_definition.get("byte_semantics") if isinstance(feature_definition, dict) else None
+        ) or "unknown"
+        self.byte_semantics = str(resolved_bs)
+        if feature_definition is not None:
+            self.feature_definition = dict(feature_definition)
+        else:
+            prep_scaling = "none"
+            if self.preprocessing_metadata:
+                payload = self.preprocessing_metadata.get("payload", self.preprocessing_metadata)
+                if isinstance(payload, dict) and isinstance(payload.get("config"), dict):
+                    prep_scaling = str(payload["config"].get("scaling_strategy", "none"))
+            self.feature_definition = build_canonical_feature_definition(
+                byte_semantics=self.byte_semantics,
+                feature_source=str(self.training_provenance.get("dataset_source") or "unknown"),
+                scaling_strategy=prep_scaling,
+            )
 
     def get_bundle_metadata(self) -> ModelBundleMetadata:
         """Return typed metadata covering provenance, calibration, preprocessing, and limitations."""
@@ -529,6 +552,8 @@ class ModelManager:
             training_provenance=dict(self.training_provenance),
             has_preprocessing_bundle=self.preprocessing_metadata is not None,
             preprocessing_config=prep_cfg,
+            byte_semantics=self.byte_semantics,
+            feature_definition=dict(self.feature_definition),
             known_limitations=dict(self.known_limitations),
             validation_metrics=dict(self.validation_metrics),
         )
@@ -840,6 +865,10 @@ class ModelManager:
             for filename in self.ARTIFACT_FILES
         }
 
+        feature_def = dict(self.feature_definition) if self.feature_definition else build_canonical_feature_definition(
+            byte_semantics=self.byte_semantics,
+            feature_source=str(self.training_provenance.get("dataset_source") or "unknown"),
+        )
         manifest = {
             "bundle_version": self.bundle_version,
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -849,6 +878,10 @@ class ModelManager:
             "classes": list(self.classes),
             "rf_multiclass_classes": list(self.rf_multiclass_classes) if self.rf_multiclass_classes is not None else list(self.classes),
             "xgb_multiclass_classes": list(self.xgb_multiclass_classes) if self.xgb_multiclass_classes is not None else list(self.classes),
+            "byte_semantics": self.byte_semantics,
+            "feature_definition": feature_def,
+            "calibration_status": self.calibration_status,
+            "dataset_provenance": dict(self.training_provenance),
             "decision_policy": self.decision_policy.model_dump(mode="json"),
             "validation_metrics": {
                 k: v.model_dump(mode="json") for k, v in self.validation_metrics.items()
@@ -865,6 +898,9 @@ class ModelManager:
         cls,
         bundle_dir: str | Path,
         verify_checksums: bool = True,
+        *,
+        expected_byte_semantics: str | None = None,
+        strict_feature_parity: bool = False,
     ) -> "ModelManager":
         """Load and integrity-verify a saved model bundle from disk."""
         source_dir = Path(bundle_dir)
@@ -887,6 +923,12 @@ class ModelManager:
             raise SchemaValidationError(
                 f"Bundle manifest classes mismatch in {source_dir}: expected {list(CANONICAL_CLASSES)}, got {manifest_classes}."
             )
+        verify_feature_definition_compatibility(
+            manifest.get("feature_definition"),
+            manifest_byte_semantics=manifest.get("byte_semantics"),
+            expected_byte_semantics=None,
+            strict=False,
+        )
 
         checksums = manifest.get("sha256_checksums", {})
         for filename in cls.ARTIFACT_FILES:
@@ -938,10 +980,9 @@ class ModelManager:
             except Exception as exc:
                 raise ModelIntegrityError(f"Invalid preprocessing_metadata.json in {source_dir}: {exc}") from exc
 
-        provenance: dict[str, Any] = {
-            "manifest_created_at_utc": manifest.get("created_at_utc"),
-            "feature_count": len(manifest_features or CANONICAL_FEATURE_NAMES),
-        }
+        provenance: dict[str, Any] = dict(manifest.get("dataset_provenance") or {})
+        provenance.setdefault("manifest_created_at_utc", manifest.get("created_at_utc"))
+        provenance.setdefault("feature_count", len(manifest_features or CANONICAL_FEATURE_NAMES))
         for meta_filename in ("training_summary.json", "training_metadata.json", "run_summary.json"):
             meta_path = source_dir / meta_filename
             if meta_path.is_file():
@@ -952,6 +993,23 @@ class ModelManager:
                             provenance[key] = meta_data[key]
                 except Exception as exc:
                     logger.warning("Failed to parse optional %s in %s: %s", meta_filename, source_dir, exc)
+
+        resolved_bs = verify_feature_definition_compatibility(
+            manifest.get("feature_definition"),
+            manifest_byte_semantics=manifest.get("byte_semantics") or provenance.get("byte_semantics"),
+            expected_byte_semantics=expected_byte_semantics,
+            strict=strict_feature_parity,
+        )
+        provenance.setdefault("byte_semantics", resolved_bs)
+        raw_fd = manifest.get("feature_definition")
+        resolved_fd = (
+            dict(raw_fd)
+            if isinstance(raw_fd, dict)
+            else build_canonical_feature_definition(
+                byte_semantics=resolved_bs,
+                feature_source=str(provenance.get("dataset_source") or "unknown"),
+            )
+        )
 
         rf_cls_raw = manifest.get("rf_multiclass_classes")
         xgb_cls_raw = manifest.get("xgb_multiclass_classes")
@@ -1004,6 +1062,8 @@ class ModelManager:
             training_provenance=provenance,
             preprocessing_metadata=prep_meta,
             known_limitations=dict(KNOWN_DATASET_LIMITATIONS),
+            byte_semantics=resolved_bs,
+            feature_definition=resolved_fd,
         )
 
     @classmethod
@@ -1048,6 +1108,9 @@ class ModelManager:
         cls,
         search_roots: Sequence[str | Path] = ("models/v2", "models"),
         verify_checksums: bool = True,
+        *,
+        expected_byte_semantics: str | None = None,
+        strict_feature_parity: bool = False,
     ) -> "ModelManager":
         """Discover and load the highest-priority valid bundle across search roots."""
         candidates = cls.discover_bundles(search_roots=search_roots)
@@ -1058,7 +1121,12 @@ class ModelManager:
         errors: list[str] = []
         for bundle_dir in candidates:
             try:
-                return cls.load_bundle(bundle_dir, verify_checksums=verify_checksums)
+                return cls.load_bundle(
+                    bundle_dir,
+                    verify_checksums=verify_checksums,
+                    expected_byte_semantics=expected_byte_semantics,
+                    strict_feature_parity=strict_feature_parity,
+                )
             except Exception as exc:
                 errors.append(f"{bundle_dir}: {exc}")
         raise ModelIntegrityError(

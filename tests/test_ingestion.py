@@ -125,3 +125,32 @@ def test_empty_file_and_header_only(tmp_path: Path):
     assert df2.empty
     assert report2.total_rows == 0
     assert report2.accepted_rows == 0
+
+
+def test_ingestion_refuses_to_mix_l3_and_l4_byte_semantics(tmp_path: Path):
+    from detection.schema import CANONICAL_FEATURE_NAMES
+
+    l4_csv = _write_cic_csv(
+        tmp_path / "l4.csv",
+        [_sample_row(src_ip="10.0.0.1", dst_port=443, label="BENIGN")],
+    )
+    canon_cols = [*CANONICAL_FEATURE_NAMES, "label"]
+    canon_vals = [1.0] * len(CANONICAL_FEATURE_NAMES)
+    canon_vals[CANONICAL_FEATURE_NAMES.index("dst_port_bucket")] = 1.0
+    canon_vals[CANONICAL_FEATURE_NAMES.index("syn_flag_ratio")] = 0.0
+    canon_vals[CANONICAL_FEATURE_NAMES.index("ack_flag_ratio")] = 0.0
+    canon_vals[CANONICAL_FEATURE_NAMES.index("fin_flag_ratio")] = 0.0
+    canon_vals[CANONICAL_FEATURE_NAMES.index("rst_flag_ratio")] = 0.0
+    canon_vals[CANONICAL_FEATURE_NAMES.index("psh_flag_ratio")] = 0.0
+    canon_vals[CANONICAL_FEATURE_NAMES.index("is_tcp")] = 1.0
+    canon_vals[CANONICAL_FEATURE_NAMES.index("is_udp")] = 0.0
+    canon_vals[CANONICAL_FEATURE_NAMES.index("is_icmp")] = 0.0
+    l3_csv = tmp_path / "l3_canonical.csv"
+    l3_csv.write_text(
+        ",".join(canon_cols) + "\n" + ",".join([*(str(v) for v in canon_vals), "NORMAL"]) + "\n",
+        encoding="utf-8",
+    )
+
+    engine = CSVIngestionEngine(dataset_profile="auto")
+    with pytest.raises(ValueError, match="Cannot mix incompatible byte_semantics"):
+        engine.ingest([l4_csv, l3_csv])

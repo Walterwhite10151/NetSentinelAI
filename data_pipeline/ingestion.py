@@ -293,9 +293,15 @@ class CSVIngestionEngine:
             if primary_spec is None:
                 primary_spec = spec
             elif primary_spec.name != spec.name:
+                if primary_spec.byte_semantics != spec.byte_semantics:
+                    raise ValueError(
+                        f"Cannot mix incompatible byte_semantics across dataset files: "
+                        f"'{primary_spec.name}' ({primary_spec.byte_semantics}) vs "
+                        f"'{spec.name}' ({spec.byte_semantics}) in '{file_path.name}'."
+                    )
                 warnings.append(
                     f"Mixed dataset profiles detected: '{primary_spec.name}' and '{spec.name}' ({file_path.name}). "
-                    "Verify byte semantics and feature parity before combining."
+                    "Verify feature parity before combining."
                 )
 
             rename_map, missing_fields, unexpected_cols = map_columns_to_canonical_raw(raw_cols, spec)

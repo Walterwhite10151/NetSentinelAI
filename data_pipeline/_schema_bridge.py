@@ -62,15 +62,19 @@ except ModuleNotFoundError as exc:
 
 # Re-export authoritative schema definitions
 SCHEMA_VERSION = _schema_mod.SCHEMA_VERSION
+CANONICAL_BYTE_SEMANTICS = _schema_mod.CANONICAL_BYTE_SEMANTICS
 CANONICAL_CLASSES = _schema_mod.CANONICAL_CLASSES
 CANONICAL_FEATURE_NAMES = _schema_mod.CANONICAL_FEATURE_NAMES
 CANONICAL_FEATURE_SPECS = _schema_mod.CANONICAL_FEATURE_SPECS
 CANONICAL_FEATURE_INDEX = _schema_mod.CANONICAL_FEATURE_INDEX
 CANONICAL_SCHEMA_HASH = _schema_mod.CANONICAL_SCHEMA_HASH
 AttackCategory = _schema_mod.AttackCategory
+FeatureCompatibilityError = _schema_mod.FeatureCompatibilityError
 SchemaValidationError = _schema_mod.SchemaValidationError
+build_canonical_feature_definition = _schema_mod.build_canonical_feature_definition
 validate_row_bounds = _schema_mod.validate_row_bounds
 validate_feature_matrix = _schema_mod.validate_feature_matrix
+verify_feature_definition_compatibility = _schema_mod.verify_feature_definition_compatibility
 verify_schema_compatibility = _schema_mod.verify_schema_compatibility
 
 # Re-export authoritative cross-team contracts
