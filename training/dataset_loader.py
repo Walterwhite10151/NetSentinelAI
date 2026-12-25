@@ -307,7 +307,7 @@ def load_prepared_splits(
 
     return PreparedDatasetSplits(
         source_dir=str(root),
-        dataset_source=str(manifest.get("dataset_source", "unknown")),
+        dataset_source=str(manifest.get("dataset_source") or manifest.get("dataset_identity") or "unknown"),
         byte_semantics=str(manifest.get("byte_semantics", "unknown")),
         schema_version=str(manifest.get("schema_version", SCHEMA_VERSION)),
         schema_hash=str(manifest.get("schema_hash", CANONICAL_SCHEMA_HASH)),

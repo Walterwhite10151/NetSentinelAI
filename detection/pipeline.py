@@ -13,8 +13,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from data_pipeline.config import FeatureEngineeringConfig, PreprocessingConfig
-from data_pipeline.preprocessing import FlowPreprocessor
 from detection.contracts import (
     BaselineAssessment,
     BatchDetectionReport,
@@ -238,6 +236,9 @@ class NetSentinelPipeline:
         if preprocessor is not None:
             self.preprocessor: PreprocessorProtocol = preprocessor
         else:
+            from data_pipeline.config import FeatureEngineeringConfig, PreprocessingConfig
+            from data_pipeline.preprocessing import FlowPreprocessor
+
             loaded_prep = None
             if self.model_manager is not None:
                 try:

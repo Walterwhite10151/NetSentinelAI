@@ -6,10 +6,12 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -781,3 +783,239 @@ def probe_official_dataset_sources(timeout_sec: float = 12.0) -> dict[str, Any]:
                 "error": str(exc),
             }
     return results
+
+
+def _s3_https_url(s3_key: str) -> str:
+    return "https://cse-cic-ids2018.s3.ca-central-1.amazonaws.com/" + urllib.parse.quote(s3_key)
+
+
+def _fetch_http_range(url: str, start: int, end: int, *, timeout_sec: float = 30.0) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={"Range": f"bytes={start}-{end}", "User-Agent": "NetSentinelAI/2.0"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        return resp.read()
+
+
+def _parse_zip64_extra(extra: bytes, uncomp32: int, comp32: int, off32: int) -> tuple[int, int, int]:
+    uncomp_sz = uncomp32
+    comp_sz = comp32
+    local_off = off32
+    pos = 0
+    while pos + 4 <= len(extra):
+        tag, size = struct.unpack("<HH", extra[pos : pos + 4])
+        pos += 4
+        if tag == 0x0001:
+            block = extra[pos : pos + size]
+            bpos = 0
+            if uncomp32 == 0xFFFFFFFF and bpos + 8 <= len(block):
+                uncomp_sz = struct.unpack("<Q", block[bpos : bpos + 8])[0]
+                bpos += 8
+            if comp32 == 0xFFFFFFFF and bpos + 8 <= len(block):
+                comp_sz = struct.unpack("<Q", block[bpos : bpos + 8])[0]
+                bpos += 8
+            if off32 == 0xFFFFFFFF and bpos + 8 <= len(block):
+                local_off = struct.unpack("<Q", block[bpos : bpos + 8])[0]
+            break
+        pos += size
+    return uncomp_sz, comp_sz, local_off
+
+
+def list_remote_s3_zip_members(
+    s3_key: str,
+    *,
+    timeout_sec: float = 25.0,
+) -> dict[str, dict[str, Any]]:
+    """Read ZIP32/ZIP64 central directory of a remote S3 ZIP archive via bounded Range requests."""
+    url = _s3_https_url(s3_key)
+    with urllib.request.urlopen(
+        urllib.request.Request(url, method="HEAD", headers={"User-Agent": "NetSentinelAI/2.0"}),
+        timeout=timeout_sec,
+    ) as resp:
+        total_len = int(resp.headers["Content-Length"])
+
+    tail_size = min(total_len, 262_144)
+    tail = _fetch_http_range(url, total_len - tail_size, total_len - 1, timeout_sec=timeout_sec)
+
+    loc64 = tail.rfind(b"PK\x06\x07")
+    if loc64 >= 0 and loc64 + 16 <= len(tail):
+        eocd64_off = struct.unpack("<Q", tail[loc64 + 8 : loc64 + 16])[0]
+        rel64 = eocd64_off - (total_len - tail_size)
+        if rel64 >= 0 and rel64 + 56 <= len(tail) and tail[rel64 : rel64 + 4] == b"PK\x06\x06":
+            cd_size, cd_offset = struct.unpack("<QQ", tail[rel64 + 40 : rel64 + 56])
+        else:
+            raise ValueError(f"ZIP64 EOCD record out of tail range for {s3_key}")
+    else:
+        eocd = tail.rfind(b"PK\x05\x06")
+        if eocd < 0:
+            raise ValueError(f"End of central directory signature missing in {s3_key}")
+        _, _, _, _, cd_size, cd_offset, _ = struct.unpack("<HHHHIIH", tail[eocd + 4 : eocd + 22])
+
+    cd = _fetch_http_range(url, cd_offset, cd_offset + cd_size - 1, timeout_sec=timeout_sec)
+    members: dict[str, dict[str, Any]] = {}
+    pos = 0
+    while pos + 46 <= len(cd):
+        if cd[pos : pos + 4] != b"PK\x01\x02":
+            break
+        comp_method = struct.unpack("<H", cd[pos + 10 : pos + 12])[0]
+        crc32_val = struct.unpack("<I", cd[pos + 16 : pos + 20])[0]
+        comp32, uncomp32, fn_len, ex_len, cm_len = struct.unpack("<IIHHH", cd[pos + 20 : pos + 34])
+        off32 = struct.unpack("<I", cd[pos + 42 : pos + 46])[0]
+        fname = cd[pos + 46 : pos + 46 + fn_len].decode("utf-8", "replace")
+        extra = cd[pos + 46 + fn_len : pos + 46 + fn_len + ex_len]
+        uncomp_sz, comp_sz, local_off = _parse_zip64_extra(extra, uncomp32, comp32, off32)
+        members[fname] = {
+            "member_name": fname,
+            "method": comp_method,
+            "crc32": crc32_val,
+            "compressed_bytes": comp_sz,
+            "uncompressed_bytes": uncomp_sz,
+            "local_header_offset": local_off,
+        }
+        pos += 46 + fn_len + ex_len + cm_len
+    return members
+
+
+def extract_remote_s3_zip_member(
+    s3_key: str,
+    member_name: str,
+    dest_path: str | Path,
+    *,
+    member_meta: Mapping[str, Any] | None = None,
+    chunk_bytes: int = 1024 * 1024,
+    timeout_sec: float = 60.0,
+) -> dict[str, Any]:
+    """Stream-extract one member from an official S3 ZIP64 archive onto disk with CRC-32 + SHA-256 verification."""
+    out_file = Path(dest_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    meta = dict(member_meta) if member_meta is not None else list_remote_s3_zip_members(s3_key)[member_name]
+    uncomp_expected = int(meta["uncompressed_bytes"])
+    comp_size = int(meta["compressed_bytes"])
+    local_off = int(meta["local_header_offset"])
+    method = int(meta["method"])
+    expected_crc = int(meta["crc32"])
+
+    if method not in (0, 8):
+        raise ValueError(f"Unsupported ZIP compression method {method} for {member_name}")
+
+    # Enforce storage budget before streaming
+    usage = shutil.disk_usage(out_file.parent)
+    needed = max(uncomp_expected + 64 * 1024 * 1024, comp_size)
+    if usage.free < needed:
+        raise RuntimeError(
+            f"Insufficient free disk at '{out_file.parent}': "
+            f"{usage.free / (1024**3):.2f} GB free < {needed / (1024**3):.2f} GB needed for {member_name}."
+        )
+
+    url = _s3_https_url(s3_key)
+    lfh = _fetch_http_range(url, local_off, local_off + 29, timeout_sec=timeout_sec)
+    if lfh[:4] != b"PK\x03\x04":
+        raise ValueError(f"Bad local file header at offset {local_off} for {member_name}")
+    fn_len, ex_len = struct.unpack("<HH", lfh[26:30])
+    data_start = local_off + 30 + fn_len + ex_len
+    data_end = data_start + comp_size - 1
+
+    tmp_file = out_file.with_suffix(out_file.suffix + ".part")
+    sha256_hash = hashlib.sha256()
+    crc_running = 0
+    written_bytes = 0
+    decompressor = zlib.decompressobj(-zlib.MAX_WBITS) if method == 8 else None
+
+    if comp_size == 0:
+        out_file.write_bytes(b"")
+    else:
+        req = urllib.request.Request(
+            url,
+            headers={"Range": f"bytes={data_start}-{data_end}", "User-Agent": "NetSentinelAI/2.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp, tmp_file.open("wb") as fout:
+            while True:
+                buf = resp.read(chunk_bytes)
+                if not buf:
+                    break
+                plain = decompressor.decompress(buf) if decompressor is not None else buf
+                if plain:
+                    fout.write(plain)
+                    sha256_hash.update(plain)
+                    crc_running = zlib.crc32(plain, crc_running)
+                    written_bytes += len(plain)
+            if decompressor is not None:
+                tail_plain = decompressor.flush()
+                if tail_plain:
+                    fout.write(tail_plain)
+                    sha256_hash.update(tail_plain)
+                    crc_running = zlib.crc32(tail_plain, crc_running)
+                    written_bytes += len(tail_plain)
+
+        if (crc_running & 0xFFFFFFFF) != expected_crc:
+            tmp_file.unlink(missing_ok=True)
+            raise ValueError(
+                f"CRC-32 mismatch extracting '{member_name}': got {crc_running & 0xFFFFFFFF:#x}, expected {expected_crc:#x}"
+            )
+        if uncomp_expected != 0xFFFFFFFF and written_bytes != uncomp_expected:
+            tmp_file.unlink(missing_ok=True)
+            raise ValueError(
+                f"Extracted byte size mismatch for '{member_name}': got {written_bytes}, expected {uncomp_expected}"
+            )
+        tmp_file.replace(out_file)
+
+    return {
+        "source_url": url,
+        "s3_key": s3_key,
+        "member_name": member_name,
+        "dest_path": str(out_file),
+        "compressed_bytes": comp_size,
+        "uncompressed_bytes": written_bytes,
+        "crc32_hex": f"{expected_crc & 0xFFFFFFFF:08x}",
+        "sha256": sha256_hash.hexdigest(),
+    }
+
+
+def download_official_s3_file(
+    s3_key: str,
+    dest_path: str | Path,
+    *,
+    chunk_bytes: int = 1024 * 1024,
+    timeout_sec: float = 60.0,
+) -> dict[str, Any]:
+    """Stream-download a single file from s3://cse-cic-ids2018 onto disk with size & SHA-256 verification."""
+    out_file = Path(dest_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    url = _s3_https_url(s3_key)
+    with urllib.request.urlopen(
+        urllib.request.Request(url, method="HEAD", headers={"User-Agent": "NetSentinelAI/2.0"}),
+        timeout=timeout_sec,
+    ) as resp:
+        expected_size = int(resp.headers["Content-Length"])
+
+    usage = shutil.disk_usage(out_file.parent)
+    if usage.free < expected_size + 64 * 1024 * 1024:
+        raise RuntimeError(
+            f"Insufficient free disk at '{out_file.parent}': "
+            f"{usage.free / (1024**3):.2f} GB free < {(expected_size / (1024**3)) + 0.06:.2f} GB."
+        )
+
+    tmp_file = out_file.with_suffix(out_file.suffix + ".part")
+    sha256_hash = hashlib.sha256()
+    written = 0
+    req = urllib.request.Request(url, headers={"User-Agent": "NetSentinelAI/2.0"})
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp, tmp_file.open("wb") as fout:
+        while True:
+            buf = resp.read(chunk_bytes)
+            if not buf:
+                break
+            fout.write(buf)
+            sha256_hash.update(buf)
+            written += len(buf)
+    if written != expected_size:
+        tmp_file.unlink(missing_ok=True)
+        raise ValueError(f"Download truncated for {s3_key}: {written} != {expected_size}")
+    tmp_file.replace(out_file)
+    return {
+        "source_url": url,
+        "s3_key": s3_key,
+        "dest_path": str(out_file),
+        "size_bytes": written,
+        "sha256": sha256_hash.hexdigest(),
+    }

@@ -257,6 +257,124 @@ def _extract_l2_macs(packet: Any) -> tuple[str | None, str | None]:
     return None, None
 
 
+def parse_raw_packet_bytes(
+    raw_bytes: bytes,
+    *,
+    timestamp: float,
+    linktype: int = 1,
+    interface_name: str = "default",
+    device_id: str | None = None,
+) -> ParsedPacket | None:
+    """Fast O(1)-allocation L2/L3/L4 packet header parser matching parse_scapy_packet() semantics."""
+    buf = raw_bytes
+    n = len(buf)
+    if not math.isfinite(timestamp) or timestamp < 0.0:
+        timestamp = time.time()
+
+    src_mac: str | None = None
+    dst_mac: str | None = None
+    l3_off = 0
+    ether_type: int | None = None
+
+    if linktype == 1:  # DLT_EN10MB (Ethernet)
+        if n < 14:
+            return None
+        dst_mac = normalize_mac_address(":".join(f"{b:02x}" for b in buf[0:6]))
+        src_mac = normalize_mac_address(":".join(f"{b:02x}" for b in buf[6:12]))
+        ether_type = int.from_bytes(buf[12:14], "big")
+        l3_off = 14
+        # Handle 802.1Q / QinQ VLAN tags
+        while ether_type in (0x8100, 0x88A8) and l3_off + 4 <= n:
+            ether_type = int.from_bytes(buf[l3_off + 2 : l3_off + 4], "big")
+            l3_off += 4
+    elif linktype == 113:  # DLT_LINUX_SLL
+        if n < 16:
+            return None
+        ether_type = int.from_bytes(buf[14:16], "big")
+        l3_off = 16
+    elif linktype in (12, 101):  # DLT_RAW (Raw IPv4/IPv6)
+        if n < 1:
+            return None
+        ip_ver = buf[0] >> 4
+        ether_type = 0x0800 if ip_ver == 4 else (0x86DD if ip_ver == 6 else None)
+        l3_off = 0
+    else:
+        return None
+
+    import socket
+
+    if ether_type == 0x0800:  # IPv4
+        if l3_off + 20 > n:
+            return None
+        ihl = (buf[l3_off] & 0x0F) * 4
+        if ihl < 20 or l3_off + ihl > n:
+            return None
+        tot_len = int.from_bytes(buf[l3_off + 2 : l3_off + 4], "big")
+        ip_len = tot_len if tot_len > 0 else (n - l3_off)
+        proto_num = buf[l3_off + 9]
+        src_ip = socket.inet_ntop(socket.AF_INET, buf[l3_off + 12 : l3_off + 16])
+        dst_ip = socket.inet_ntop(socket.AF_INET, buf[l3_off + 16 : l3_off + 20])
+        l4_off = l3_off + ihl
+    elif ether_type == 0x86DD:  # IPv6
+        if l3_off + 40 > n:
+            return None
+        plen = int.from_bytes(buf[l3_off + 4 : l3_off + 6], "big")
+        ip_len = 40 + plen if plen > 0 else (n - l3_off)
+        proto_num = buf[l3_off + 6]
+        src_ip = socket.inet_ntop(socket.AF_INET6, buf[l3_off + 8 : l3_off + 24])
+        dst_ip = socket.inet_ntop(socket.AF_INET6, buf[l3_off + 24 : l3_off + 40])
+        l4_off = l3_off + 40
+    else:
+        return None
+
+    ip_len = max(0, min(MAX_IP_PACKET_BYTES, int(ip_len)))
+    protocol: ProtocolName = "OTHER"
+    src_port = 0
+    dst_port = 0
+    syn = ack = fin = rst = psh = False
+
+    if proto_num == 6:
+        protocol = "TCP"
+        if l4_off + 4 <= n:
+            src_port = int.from_bytes(buf[l4_off : l4_off + 2], "big")
+            dst_port = int.from_bytes(buf[l4_off + 2 : l4_off + 4], "big")
+        if l4_off + 14 <= n:
+            flags = buf[l4_off + 13]
+            fin = bool(flags & 0x01)
+            syn = bool(flags & 0x02)
+            rst = bool(flags & 0x04)
+            psh = bool(flags & 0x08)
+            ack = bool(flags & 0x10)
+    elif proto_num == 17:
+        protocol = "UDP"
+        if l4_off + 4 <= n:
+            src_port = int.from_bytes(buf[l4_off : l4_off + 2], "big")
+            dst_port = int.from_bytes(buf[l4_off + 2 : l4_off + 4], "big")
+    elif proto_num in (1, 58):
+        protocol = "ICMP"
+
+    parsed = ParsedPacket(
+        timestamp=timestamp,
+        src_ip=src_ip,
+        dst_ip=dst_ip,
+        src_port=max(0, min(65535, src_port)),
+        dst_port=max(0, min(65535, dst_port)),
+        protocol=protocol,
+        ip_len=ip_len,
+        syn=syn,
+        ack=ack,
+        fin=fin,
+        rst=rst,
+        psh=psh,
+        interface_name=interface_name or "default",
+        src_mac=src_mac,
+        dst_mac=dst_mac,
+        device_id=device_id.strip() if device_id and device_id.strip() else None,
+    )
+    ok, _ = validate_parsed_packet(parsed)
+    return parsed if ok else None
+
+
 def parse_scapy_packet(
     packet: Any,
     interface_name: str = "default",

@@ -971,15 +971,28 @@ class ReproducibleDatasetPreparer:
         per_file_stats: list[dict[str, Any]] = []
 
         for entry in pcap_sources:
+            label_fn = None
+            entry_max_packets = max_packets_per_file
+            entry_max_flows = None
             if isinstance(entry, Mapping):
                 p_path = Path(entry["pcap_path"])
                 day_label = entry.get("day_label")
                 labels_csv = entry.get("labels_csv")
                 flow_labels = entry.get("flow_labels")
+                label_fn = entry.get("label_fn")
+                if entry.get("max_packets") is not None:
+                    entry_max_packets = int(entry["max_packets"])
+                if entry.get("max_flows") is not None:
+                    entry_max_flows = int(entry["max_flows"])
             else:
                 p_path = Path(entry[0])
                 second = entry[1]
-                if isinstance(second, (str, Path)) and Path(second).is_file():
+                if callable(second):
+                    label_fn = second
+                    day_label = None
+                    labels_csv = None
+                    flow_labels = None
+                elif isinstance(second, (str, Path)) and Path(second).is_file():
                     labels_csv = Path(second)
                     day_label = None
                     flow_labels = None
@@ -995,7 +1008,8 @@ class ReproducibleDatasetPreparer:
             flows = extract_raw_flows_from_pcap(
                 p_path,
                 idle_timeout_sec=idle_timeout_sec,
-                max_packets=max_packets_per_file,
+                max_packets=entry_max_packets,
+                max_flows=entry_max_flows,
             )
             file_stat: dict[str, Any] = {"pcap_file": p_path.name, "flows_extracted": len(flows)}
             if labels_csv is not None:
@@ -1008,6 +1022,10 @@ class ReproducibleDatasetPreparer:
                 )
                 file_stat["labeling_mode"] = "csv_5tuple_match"
                 file_stat["match_stats"] = match_stats
+            elif label_fn is not None:
+                labels = [str(label_fn(f)) for f in flows]
+                file_stat["labeling_mode"] = "scenario_rule_fn"
+                file_stat["raw_label_counts"] = dict(Counter(labels))
             elif flow_labels is not None:
                 if len(flow_labels) != len(flows):
                     raise ValueError(

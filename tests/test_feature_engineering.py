@@ -228,3 +228,128 @@ def test_timestamps_to_epoch_seconds_all_pandas_units_and_nat():
         assert np.isnan(sec[3])
 
     assert timestamps_to_epoch_seconds([]).size == 0
+
+
+def test_parse_raw_packet_bytes_and_streaming_pcap_parity(tmp_path):
+    """Fast raw-packet parser and streaming PCAP extractor must match Scapy parser."""
+    from scapy.all import Dot1Q, Ether, ICMP, IP, Raw, TCP, UDP, wrpcap
+
+    from agent.platform_adapter import parse_raw_packet_bytes, parse_scapy_packet
+    from data_pipeline.feature_engineering import (
+        extract_raw_flows_from_pcap,
+        iter_raw_flows_from_pcap,
+    )
+
+    pkts = [
+        Ether(src="00:11:22:33:44:55", dst="aa:bb:cc:dd:ee:ff")
+        / IP(src="10.0.0.10", dst="10.0.0.20", ttl=64)
+        / TCP(sport=50001, dport=443, flags="SA")
+        / Raw(b"hello"),
+        Ether(src="aa:bb:cc:dd:ee:ff", dst="00:11:22:33:44:55")
+        / Dot1Q(vlan=10)
+        / IP(src="10.0.0.20", dst="10.0.0.10", ttl=63)
+        / TCP(sport=443, dport=50001, flags="A")
+        / Raw(b"world!"),
+        Ether(src="00:11:22:33:44:55", dst="aa:bb:cc:dd:ee:ff")
+        / IP(src="10.0.0.10", dst="10.0.0.30", ttl=64)
+        / UDP(sport=5353, dport=53)
+        / Raw(b"\x01\x02\x03\x04"),
+        Ether(src="00:11:22:33:44:55", dst="aa:bb:cc:dd:ee:ff")
+        / IP(src="10.0.0.10", dst="10.0.0.40", ttl=64)
+        / ICMP(),
+    ]
+    base_ts = 1700000000.0
+    for idx, pkt in enumerate(pkts):
+        pkt.time = base_ts + idx * 0.25
+
+    for idx, pkt in enumerate(pkts):
+        scapy_parsed = parse_scapy_packet(pkt, interface_name="eth0")
+        raw_parsed = parse_raw_packet_bytes(
+            bytes(pkt),
+            timestamp=float(pkt.time),
+            linktype=1,
+            interface_name="eth0",
+        )
+        assert scapy_parsed is not None, f"scapy failed on packet {idx}"
+        assert raw_parsed is not None, f"raw parser failed on packet {idx}"
+        assert raw_parsed.src_ip == scapy_parsed.src_ip
+        assert raw_parsed.dst_ip == scapy_parsed.dst_ip
+        assert raw_parsed.src_port == scapy_parsed.src_port
+        assert raw_parsed.dst_port == scapy_parsed.dst_port
+        assert raw_parsed.protocol == scapy_parsed.protocol
+        assert raw_parsed.ip_len == scapy_parsed.ip_len
+        assert raw_parsed.syn == scapy_parsed.syn
+        assert raw_parsed.ack == scapy_parsed.ack
+        assert raw_parsed.fin == scapy_parsed.fin
+        assert raw_parsed.rst == scapy_parsed.rst
+        assert raw_parsed.psh == scapy_parsed.psh
+        assert raw_parsed.src_mac == scapy_parsed.src_mac
+        assert raw_parsed.dst_mac == scapy_parsed.dst_mac
+
+    pcap_path = tmp_path / "parity.pcap"
+    wrpcap(str(pcap_path), pkts)
+
+    all_flows = extract_raw_flows_from_pcap(pcap_path, idle_timeout_sec=60.0)
+    assert len(all_flows) == 3
+    capped_flows = list(iter_raw_flows_from_pcap(pcap_path, idle_timeout_sec=60.0, max_flows=2))
+    assert len(capped_flows) == 2
+
+
+def test_labeled_pcap_preparer_accepts_callable_label_fn(tmp_path):
+    """ReproducibleDatasetPreparer must support per-flow label_fn callables and bounds."""
+    from scapy.all import Ether, IP, Raw, TCP, wrpcap
+
+    from training.dataset_preparer import DatasetPreparationConfig, ReproducibleDatasetPreparer
+
+    pkts = []
+    base_ts = 1700001000.0
+    for i in range(18):
+        attacker = i % 3 == 0
+        src = "18.219.211.138" if attacker else f"172.31.69.{10 + (i % 4)}"
+        dst = "172.31.69.26" if attacker else "93.184.216.34"
+        sport = 40000 + i
+        dport = 8080 if attacker else 443
+        pkt1 = (
+            Ether(src="00:11:22:33:44:55", dst="aa:bb:cc:dd:ee:ff")
+            / IP(src=src, dst=dst, ttl=64)
+            / TCP(sport=sport, dport=dport, flags="PA")
+            / Raw(b"x" * (16 + i * 10))
+        )
+        pkt1.time = base_ts + i * 2.0
+        pkt2 = (
+            Ether(src="00:11:22:33:44:55", dst="aa:bb:cc:dd:ee:ff")
+            / IP(src=src, dst=dst, ttl=64)
+            / TCP(sport=sport, dport=dport, flags="A")
+            / Raw(b"y" * (8 + i * 6))
+        )
+        pkt2.time = base_ts + i * 2.0 + 0.01 * (i + 1)
+        pkts.extend([pkt1, pkt2])
+
+    pcap_path = tmp_path / "labeled_callable.pcap"
+    wrpcap(str(pcap_path), pkts)
+
+    out_dir = tmp_path / "prepared"
+    cfg = DatasetPreparationConfig(
+        dataset_identity="test_callable_pcap",
+        require_l3_byte_parity=True,
+        train_ratio=0.6,
+        val_ratio=0.2,
+        test_ratio=0.2,
+        embargo_rows=0,
+    )
+    preparer = ReproducibleDatasetPreparer(config=cfg)
+    result = preparer.prepare_from_labeled_pcaps(
+        pcap_sources=[
+            {
+                "pcap_path": pcap_path,
+                "label_fn": lambda f: "BOTNET" if f.src_ip == "18.219.211.138" else "NORMAL",
+                "max_packets": 36,
+                "max_flows": 18,
+            }
+        ],
+        output_dir=out_dir,
+        is_synthetic_fixture=True,
+    )
+    assert result.byte_semantics == "l3_ip_total"
+    assert sum(result.split_sizes.values()) == 18
+

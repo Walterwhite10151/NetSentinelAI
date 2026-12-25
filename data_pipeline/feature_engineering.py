@@ -633,22 +633,20 @@ class FeatureEngineer:
         return result_df, report
 
 
-def extract_raw_flows_from_pcap(
+def iter_raw_flows_from_pcap(
     pcap_path: str | Path,
     idle_timeout_sec: float = 60.0,
     max_packets: int | None = None,
-) -> list[RawNetworkFlow]:
-    """Replay a local PCAP file through Vivek's collector aggregator without modifying agent/.
-
-    Guarantees exact L3 IP-layer byte semantics and 60s rolling window parity with live capture.
-    Raises RuntimeError if optional dependency ``scapy`` is unavailable.
-    """
+    max_flows: int | None = None,
+    flush_every_n_packets: int = 10_000,
+):
+    """Stream a PCAP or PCAPNG file through FlowAggregator in bounded O(active_flows) memory."""
     path = Path(pcap_path)
     if not path.is_file():
         raise FileNotFoundError(f"PCAP file not found: {path}")
 
     try:
-        from scapy.all import PcapReader  # type: ignore[import-not-found]
+        from scapy.all import PcapNgReader, PcapReader, RawPcapNgReader, RawPcapReader  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError(
             "PCAP replay requires 'scapy' (listed in requirements.txt). "
@@ -656,20 +654,98 @@ def extract_raw_flows_from_pcap(
         ) from exc
 
     from agent.flow_aggregator import FlowAggregator
-    from agent.platform_adapter import parse_scapy_packet
+    from agent.platform_adapter import parse_raw_packet_bytes, parse_scapy_packet
+
+    with path.open("rb") as fh:
+        magic = fh.read(4)
+    is_ng = magic == b"\x0a\x0d\x0d\x0a"
+    raw_reader_cls = RawPcapNgReader if is_ng else RawPcapReader
 
     aggregator = FlowAggregator(idle_timeout_sec=idle_timeout_sec)
-    flows: list[RawNetworkFlow] = []
     pkt_count = 0
+    emitted_count = 0
+    use_scapy_fallback = False
 
-    with PcapReader(str(path)) as reader:
-        for pkt in reader:
-            if max_packets is not None and pkt_count >= max_packets:
-                break
-            pkt_count += 1
-            parsed = parse_scapy_packet(pkt, interface_name=path.name)
-            if parsed is not None:
-                flows.extend(aggregator.process_packet(parsed))
+    with raw_reader_cls(str(path)) as reader:
+        linktype = int(getattr(reader, "linktype", 1) or 1)
+        if linktype not in (1, 12, 101, 113):
+            use_scapy_fallback = True
+        else:
+            ts_div = 1_000_000_000.0 if getattr(reader, "nano", False) else 1_000_000.0
+            for raw_pkt, meta in reader:
+                if max_packets is not None and pkt_count >= max_packets:
+                    break
+                pkt_count += 1
+                if hasattr(meta, "sec") and hasattr(meta, "usec"):
+                    ts = float(meta.sec) + (float(meta.usec) / ts_div)
+                elif hasattr(meta, "tshigh") and hasattr(meta, "tslow"):
+                    tsres = float(getattr(meta, "tsresol", 1_000_000) or 1_000_000)
+                    ts = ((int(meta.tshigh) << 32) | int(meta.tslow)) / tsres
+                else:
+                    ts = 0.0
+                parsed = parse_raw_packet_bytes(
+                    raw_pkt,
+                    timestamp=ts,
+                    linktype=int(getattr(meta, "linktype", linktype) or linktype),
+                    interface_name=path.name,
+                )
+                if parsed is not None:
+                    for flow in aggregator.process_packet(parsed):
+                        yield flow
+                        emitted_count += 1
+                        if max_flows is not None and emitted_count >= max_flows:
+                            return
+                    if flush_every_n_packets > 0 and pkt_count % flush_every_n_packets == 0:
+                        for flow in aggregator.flush_expired(now=parsed.timestamp):
+                            yield flow
+                            emitted_count += 1
+                            if max_flows is not None and emitted_count >= max_flows:
+                                return
 
-    flows.extend(aggregator.flush_all())
-    return flows
+    if use_scapy_fallback:
+        reader_cls = PcapNgReader if is_ng else PcapReader
+        with reader_cls(str(path)) as reader:
+            for pkt in reader:
+                if max_packets is not None and pkt_count >= max_packets:
+                    break
+                pkt_count += 1
+                parsed = parse_scapy_packet(pkt, interface_name=path.name)
+                if parsed is not None:
+                    for flow in aggregator.process_packet(parsed):
+                        yield flow
+                        emitted_count += 1
+                        if max_flows is not None and emitted_count >= max_flows:
+                            return
+                    if flush_every_n_packets > 0 and pkt_count % flush_every_n_packets == 0:
+                        for flow in aggregator.flush_expired(now=parsed.timestamp):
+                            yield flow
+                            emitted_count += 1
+                            if max_flows is not None and emitted_count >= max_flows:
+                                return
+
+    for flow in aggregator.flush_all():
+        yield flow
+        emitted_count += 1
+        if max_flows is not None and emitted_count >= max_flows:
+            return
+
+
+def extract_raw_flows_from_pcap(
+    pcap_path: str | Path,
+    idle_timeout_sec: float = 60.0,
+    max_packets: int | None = None,
+    max_flows: int | None = None,
+) -> list[RawNetworkFlow]:
+    """Replay a local PCAP/PCAPNG file through Vivek's collector aggregator without loading packets into RAM.
+
+    Guarantees exact L3 IP-layer byte semantics and 60s rolling window parity with live capture.
+    Raises RuntimeError if optional dependency ``scapy`` is unavailable.
+    """
+    return list(
+        iter_raw_flows_from_pcap(
+            pcap_path=pcap_path,
+            idle_timeout_sec=idle_timeout_sec,
+            max_packets=max_packets,
+            max_flows=max_flows,
+        )
+    )
