@@ -24,6 +24,44 @@ def render_live_monitor_page(state: DashboardState) -> None:
         render_live_unavailable_error(state.live_error or "Pipeline unavailable.")
         return
 
+    if state.mode is DashboardMode.LIVE:
+        if state.capture_state == "error" and state.capture_error:
+            st.error(f"**Live Capture Error** — {state.capture_error}")
+        cm = state.collector_metrics
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            cap_accent = SOC_COLORS["green"] if state.capture_state == "running" else (
+                SOC_COLORS["red"] if state.capture_state == "error" else SOC_COLORS["amber"]
+            )
+            render_metric_card(
+                "Capture State",
+                state.capture_state.upper(),
+                f"Interface: {state.active_interface or 'auto'}",
+                accent=cap_accent,
+            )
+        with c2:
+            render_metric_card(
+                "Packets Captured",
+                int(cm.get("packets_captured", 0)),
+                f"Processed: {int(cm.get('packets_processed', 0))} · Dropped: {int(cm.get('packets_dropped_queue_full', 0))}",
+                accent=SOC_COLORS["blue"],
+            )
+        with c3:
+            render_metric_card(
+                "Active Flows",
+                int(cm.get("active_flows", 0)),
+                f"Emitted: {int(cm.get('flows_emitted', 0))}",
+                accent=SOC_COLORS["blue"],
+            )
+        with c4:
+            errs = int(cm.get("capture_errors", 0))
+            render_metric_card(
+                "Capture Errors",
+                errs,
+                "Passive collector diagnostics",
+                accent=SOC_COLORS["red"] if errs > 0 else SOC_COLORS["green"],
+            )
+
     snapshot = state.snapshot
     if snapshot is None:
         render_empty_state("No Telemetry", "No snapshot available.")

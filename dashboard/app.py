@@ -65,6 +65,28 @@ def main() -> None:
             service.set_mode(selected_mode)
 
         if selected_mode is DashboardMode.LIVE:
+            discovered = service.list_available_interfaces()
+            iface_options = ["Auto-select"] + [info.name for info in discovered]
+            current_iface = service.selected_interface or "Auto-select"
+            iface_idx = iface_options.index(current_iface) if current_iface in iface_options else 0
+            chosen_iface = st.selectbox(
+                "Capture Interface",
+                options=iface_options,
+                index=iface_idx,
+                key="live_iface_select",
+                help="Passive capture interface (read-only sniffing; no probing or injection).",
+            )
+            target_iface = None if chosen_iface == "Auto-select" else chosen_iface
+            service.set_interface(target_iface)
+
+            c_start, c_stop = st.columns(2)
+            with c_start:
+                if st.button("Start Capture", use_container_width=True):
+                    service.start_live_capture(interface=target_iface)
+            with c_stop:
+                if st.button("Stop Capture", use_container_width=True):
+                    service.stop_live_capture()
+
             if st.button("Retry Pipeline Init", use_container_width=True):
                 service.retry_live_initialization()
 

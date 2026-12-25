@@ -158,6 +158,44 @@ def test_unsupported_window_never_fabricated_by_default():
     with pytest.raises(ValueError, match="src_unique_dst_ports_window"):
         eng_strict.transform_dataset_frame(df, spec)
 
+    # Column present but all src_ip/timestamp values missing -> must still treat as unsupported (never fabricate)
+    df_empty_vals = pd.DataFrame(
+        {
+            "src_ip": ["", None],
+            "dst_port": [443, 80],
+            "timestamp_utc": [pd.NaT, pd.NaT],
+            "protocol": ["6", "6"],
+            "flow_duration": [100_000.0, 200_000.0],
+            "total_fwd_packets": [2.0, 2.0],
+            "total_bwd_packets": [2.0, 2.0],
+            "total_fwd_bytes": [200.0, 200.0],
+            "total_bwd_bytes": [400.0, 400.0],
+        }
+    )
+    out_empty, rep_empty = eng.transform_dataset_frame(df_empty_vals, resolve_dataset_spec("cic_ids2017_traffic_labelling"))
+    assert "src_unique_dst_ports_window" in rep_empty.unsupported_features
+    assert rep_empty.window_feature_status == "unsupported_missing_ip_or_timestamp"
+    assert np.all(np.isnan(out_empty["src_unique_dst_ports_window"]))
+
+    # Mixed rows: valid row gets window count; missing-input row stays NaN (never fabricated)
+    df_partial = pd.DataFrame(
+        {
+            "src_ip": ["10.0.0.5", ""],
+            "dst_port": [443, 80],
+            "timestamp": ["2026-12-24T12:00:00Z", "2026-12-24T12:00:05Z"],
+            "protocol": ["6", "6"],
+            "flow_duration": [100_000.0, 200_000.0],
+            "total_fwd_packets": [2.0, 2.0],
+            "total_bwd_packets": [2.0, 2.0],
+            "total_fwd_bytes": [200.0, 200.0],
+            "total_bwd_bytes": [400.0, 400.0],
+        }
+    )
+    out_part, rep_part = eng.transform_dataset_frame(df_partial, resolve_dataset_spec("cic_ids2017_traffic_labelling"))
+    assert out_part.loc[0, "src_unique_dst_ports_window"] == 1.0
+    assert np.isnan(out_part.loc[1, "src_unique_dst_ports_window"])
+    assert any("left as NaN" in w for w in rep_part.warnings)
+
 
 def test_helpers_bounds_and_protocol_flags():
     assert dst_port_to_bucket(80) == 0.0

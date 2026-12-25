@@ -61,18 +61,30 @@ KNOWN_DATASET_LIMITATIONS: dict[str, Any] = {
 
 def _inspect_calibration_status(model: Any) -> dict[str, Any]:
     """Return runtime calibration metadata without concealing uncalibrated fallbacks."""
+    extra = getattr(model, "netsentinel_calibration_info_", None)
     if isinstance(model, CalibratedClassifierCV):
-        return {
+        info: dict[str, Any] = {
             "calibrated": True,
             "method": getattr(model, "method", "unknown"),
             "cv": getattr(model, "cv", None),
             "n_calibrated_folds": len(getattr(model, "calibrated_classifiers_", [])),
         }
-    return {
+        if isinstance(extra, dict):
+            info["fallback_used"] = bool(extra.get("fallback_used", False))
+            if extra.get("fallback_reason"):
+                info["fallback_reason"] = extra["fallback_reason"]
+        return info
+    info = {
         "calibrated": False,
         "method": "uncalibrated_fallback",
         "estimator_type": type(model).__name__,
     }
+    if isinstance(extra, dict):
+        info["requested_method"] = extra.get("requested_method")
+        info["fallback_used"] = bool(extra.get("fallback_used", False))
+        if extra.get("fallback_reason"):
+            info["fallback_reason"] = extra["fallback_reason"]
+    return info
 
 
 @dataclass(frozen=True)
@@ -870,6 +882,11 @@ class ModelManager:
             raise SchemaValidationError(
                 f"Bundle manifest feature_names mismatch in {source_dir}: expected canonical 28-feature order."
             )
+        manifest_classes = manifest.get("classes")
+        if manifest_classes is not None and tuple(manifest_classes) != CANONICAL_CLASSES:
+            raise SchemaValidationError(
+                f"Bundle manifest classes mismatch in {source_dir}: expected {list(CANONICAL_CLASSES)}, got {manifest_classes}."
+            )
 
         checksums = manifest.get("sha256_checksums", {})
         for filename in cls.ARTIFACT_FILES:
@@ -907,11 +924,16 @@ class ModelManager:
         if prep_path.is_file():
             try:
                 prep_raw = json.loads(prep_path.read_text(encoding="utf-8"))
-                prep_payload = prep_raw.get("payload", prep_raw)
-                if isinstance(prep_payload, dict) and "schema_version" in prep_payload and "schema_hash" in prep_payload:
-                    verify_schema_compatibility(
-                        prep_payload["schema_version"], prep_payload["schema_hash"]
-                    )
+                if isinstance(prep_raw, dict) and "payload" in prep_raw and "sha256" in prep_raw:
+                    from data_pipeline.preprocessing import FlowPreprocessor
+
+                    FlowPreprocessor.load(prep_path, verify_checksum=verify_checksums)
+                else:
+                    prep_payload = prep_raw.get("payload", prep_raw)
+                    if isinstance(prep_payload, dict) and "schema_version" in prep_payload and "schema_hash" in prep_payload:
+                        verify_schema_compatibility(
+                            prep_payload["schema_version"], prep_payload["schema_hash"]
+                        )
                 prep_meta = prep_raw
             except Exception as exc:
                 raise ModelIntegrityError(f"Invalid preprocessing_metadata.json in {source_dir}: {exc}") from exc
@@ -920,24 +942,48 @@ class ModelManager:
             "manifest_created_at_utc": manifest.get("created_at_utc"),
             "feature_count": len(manifest_features or CANONICAL_FEATURE_NAMES),
         }
-        summary_path = source_dir / "training_summary.json"
-        if summary_path.is_file():
-            try:
-                summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
-                for key in ("dataset_source", "byte_semantics", "generated_at_utc", "trained_metadata"):
-                    if key in summary_data:
-                        provenance[key] = summary_data[key]
-            except Exception as exc:
-                logger.warning("Failed to parse optional training_summary.json in %s: %s", source_dir, exc)
+        for meta_filename in ("training_summary.json", "training_metadata.json", "run_summary.json"):
+            meta_path = source_dir / meta_filename
+            if meta_path.is_file():
+                try:
+                    meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+                    for key in ("dataset_source", "byte_semantics", "generated_at_utc", "trained_metadata", "calibration_results"):
+                        if key in meta_data and key not in provenance:
+                            provenance[key] = meta_data[key]
+                except Exception as exc:
+                    logger.warning("Failed to parse optional %s in %s: %s", meta_filename, source_dir, exc)
 
         rf_cls_raw = manifest.get("rf_multiclass_classes")
         xgb_cls_raw = manifest.get("xgb_multiclass_classes")
-        cal_status = {
+        cal_status: dict[str, Any] = {
             "rf_binary": _inspect_calibration_status(rf_binary),
             "xgb_binary": _inspect_calibration_status(xgb_binary),
             "rf_multiclass": _inspect_calibration_status(rf_multiclass),
             "xgb_multiclass": _inspect_calibration_status(xgb_multiclass),
         }
+        cal_report_path = source_dir / "calibration_report.json"
+        if cal_report_path.is_file():
+            try:
+                cal_report = json.loads(cal_report_path.read_text(encoding="utf-8"))
+                for slot_name in ("rf_binary", "xgb_binary", "rf_multiclass", "xgb_multiclass"):
+                    if slot_name in cal_report and isinstance(cal_report[slot_name], dict):
+                        cal_status[slot_name]["report"] = {
+                            "selected_method": cal_report[slot_name].get("selected_method"),
+                            "is_calibrated": cal_report[slot_name].get("is_calibrated"),
+                            "fallback_used": cal_report[slot_name].get("fallback_used"),
+                            "fallback_reason": cal_report[slot_name].get("fallback_reason"),
+                        }
+            except Exception as exc:
+                logger.warning("Failed to parse optional calibration_report.json in %s: %s", source_dir, exc)
+
+        uncalibrated_slots = [
+            slot_name
+            for slot_name in ("rf_binary", "xgb_binary", "rf_multiclass", "xgb_multiclass")
+            if not cal_status[slot_name].get("calibrated", False)
+        ]
+        provenance["all_supervised_calibrated"] = len(uncalibrated_slots) == 0
+        if uncalibrated_slots:
+            provenance["uncalibrated_slots"] = uncalibrated_slots
 
         return cls(
             bundle_version=str(manifest["bundle_version"]),

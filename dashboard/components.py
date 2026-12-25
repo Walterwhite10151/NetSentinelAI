@@ -59,6 +59,7 @@ def identity_badge_html(classification: DeviceIdentityClassification) -> str:
         "VERIFIED": "green",
         "MAC_DERIVED": "blue",
         "UNVERIFIED": "amber",
+        "INTERFACE_FALLBACK": "slate",
     }
     return badge_html(classification.label, tone_map.get(classification.tier, "slate"))
 
@@ -85,14 +86,25 @@ def render_mode_banner(state: DashboardState) -> None:
         banner_cls = "soc-banner-demo"
         mode_badge = badge_html("DEMO MODE — DETERMINISTIC FIXTURES", "amber")
         detail = "Displaying M1 synthetic fixtures. Switch to LIVE MODE in the sidebar to inspect pipeline outputs."
+        capture_badge = ""
     elif state.is_live_ready:
         banner_cls = "soc-banner-live"
         mode_badge = badge_html("LIVE MODE — PIPELINE ACTIVE", "green")
         detail = "Displaying bounded real-time outputs from NetSentinelPipeline."
+        cap_tone = {
+            "running": "green",
+            "starting": "blue",
+            "stopping": "amber",
+            "stopped": "slate",
+            "error": "red",
+        }.get(state.capture_state, "slate")
+        iface_suffix = f" ({state.active_interface})" if state.active_interface else ""
+        capture_badge = " " + badge_html(f"CAPTURE: {state.capture_state.upper()}{iface_suffix}", cap_tone)
     else:
         banner_cls = "soc-banner-error"
         mode_badge = badge_html("LIVE MODE — UNAVAILABLE", "red")
         detail = state.live_error or "Live pipeline is not initialized."
+        capture_badge = " " + badge_html(f"CAPTURE: {state.capture_state.upper()}", "red")
 
     ml_badge = (
         badge_html("ML: AVAILABLE", "green")
@@ -106,7 +118,7 @@ def render_mode_banner(state: DashboardState) -> None:
         f"""
         <div class="soc-banner {banner_cls}">
             <div>
-                {mode_badge} {ml_badge} {passive_badge}
+                {mode_badge}{capture_badge} {ml_badge} {passive_badge}
                 <div class="soc-card-sub" style="margin-top:0.35rem;">{html.escape(detail)}</div>
             </div>
             <div class="soc-card-sub soc-mono">Last refreshed: {refreshed}</div>

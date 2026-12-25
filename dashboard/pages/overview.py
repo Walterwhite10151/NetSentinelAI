@@ -36,19 +36,33 @@ def render_overview_page(state: DashboardState) -> None:
     # Top KPI row
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        status_text = "DEMO FIXTURES" if metrics.is_demo_data else "MONITORING"
-        accent = SOC_COLORS["amber"] if metrics.is_demo_data else SOC_COLORS["green"]
+        if metrics.is_demo_data:
+            status_text = "DEMO FIXTURES"
+            accent = SOC_COLORS["amber"]
+        elif state.capture_state == "running":
+            status_text = "CAPTURE RUNNING"
+            accent = SOC_COLORS["green"]
+        elif state.capture_state == "error":
+            status_text = "CAPTURE ERROR"
+            accent = SOC_COLORS["red"]
+        else:
+            status_text = f"LIVE ({state.capture_state.upper()})"
+            accent = SOC_COLORS["blue"]
         render_metric_card(
             "Monitoring Status",
             status_text,
-            f"Passive-only: {'Yes' if snapshot.passive_only else 'No'}",
+            f"Passive-only: {'Yes' if snapshot.passive_only else 'No'}"
+            + (f" · NIC: {state.active_interface}" if state.active_interface else ""),
             accent=accent,
         )
     with c2:
         render_metric_card(
             "Active Devices",
             metrics.active_devices,
-            f"{metrics.verified_devices} verified · {metrics.unverified_scopes} unverified scopes",
+            (
+                f"{metrics.verified_devices} verified · {metrics.mac_derived_devices} MAC · "
+                f"{metrics.unverified_identities} unverified · {metrics.interface_fallback_scopes} iface"
+            ),
             accent=SOC_COLORS["blue"],
         )
     with c3:

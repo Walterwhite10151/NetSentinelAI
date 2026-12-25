@@ -162,13 +162,30 @@ def test_m1_model_discovery_provenance_preprocessing_and_load_failure(tmp_path: 
     assert preds.xgb_multiclass_probs.shape == (2, len(CANONICAL_CLASSES))
     assert np.allclose(preds.xgb_multiclass_probs.sum(axis=1), 1.0, atol=1e-5)
 
-    # Schema mismatch raises SchemaValidationError; missing artifact raises ModelIntegrityError
+    # Schema mismatch / invalid classes / tampered preprocessor raise expected errors
     assert ModelManager.discover_bundles([tmp_path / "nonexistent"]) == []
     bad_dir = tmp_path / "broken_bundle"
     bad_dir.mkdir()
     (bad_dir / "manifest.json").write_text(json.dumps({"schema_version": "1.0.0"}), encoding="utf-8")
     with pytest.raises(SchemaValidationError):
         ModelManager.load_bundle(bad_dir)
+
+    bad_cls_dir = tmp_path / "bad_classes_bundle"
+    bad_cls_dir.mkdir()
+    (bad_cls_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "schema_hash": CANONICAL_SCHEMA_HASH,
+                "feature_names": list(CANONICAL_FEATURE_NAMES),
+                "classes": ["NORMAL", "WRONG_CLASS"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SchemaValidationError, match="classes mismatch"):
+        ModelManager.load_bundle(bad_cls_dir)
+
     missing_dir = tmp_path / "empty_bundle"
     missing_dir.mkdir()
     with pytest.raises(ModelIntegrityError):
@@ -408,3 +425,50 @@ def test_m1_dashboard_fixtures_conform_to_contracts() -> None:
     ev = build_sample_model_evidence()
     assert ev.known_limitations["cic_ids2017_botnet_f1"] == 0.0
     assert snap.passive_only is True
+
+
+def test_pcap_replay_to_pipeline_feature_parity_and_byte_mismatch_warning(tmp_path: Path) -> None:
+    """Verify real PCAP parsing -> FlowAggregator -> FeatureEngineer -> NetSentinelPipeline parity."""
+    from scapy.all import IP, TCP, Ether, wrpcap  # type: ignore[import-untyped]
+    from data_pipeline.feature_engineering import extract_raw_flows_from_pcap
+
+    pcap_path = tmp_path / "sample_traffic.pcap"
+    cli_mac = "ac:bb:cc:dd:ee:11"
+    srv_mac = "00:11:22:33:44:99"
+    pkts = [
+        Ether(src=cli_mac, dst=srv_mac) / IP(src="192.168.1.10", dst="93.184.216.34") / TCP(sport=51000, dport=443, flags="S") / b"hello",
+        Ether(src=srv_mac, dst=cli_mac) / IP(src="93.184.216.34", dst="192.168.1.10") / TCP(sport=443, dport=51000, flags="SA") / b"world!",
+        Ether(src=cli_mac, dst=srv_mac) / IP(src="192.168.1.10", dst="93.184.216.34") / TCP(sport=51000, dport=443, flags="R"),
+    ]
+    pkts[0].time = 1700000100.00
+    pkts[1].time = 1700000100.02
+    pkts[2].time = 1700000100.04
+    wrpcap(str(pcap_path), pkts)
+
+    flows = extract_raw_flows_from_pcap(pcap_path)
+    assert len(flows) == 1
+    flow = flows[0]
+    assert flow.protocol == "TCP"
+    # L3 IP total lengths: packet 0 = 20+20+5=45, packet 2 = 20+20=40 -> fwd=85; packet 1 = 20+20+6=46 -> bwd=46
+    assert flow.total_fwd_bytes == 85
+    assert flow.total_bwd_bytes == 46
+    assert flow.verified_mac == cli_mac
+
+    models_root = tmp_path / "models" / "v2"
+    bundle_dir = _make_synthetic_bundle(models_root, "candidate_003", "2.0.0-pcap-test")
+    baseline = LocalBaselineTracker(db_path=tmp_path / "pcap_baseline.db", min_warmup_flows=2)
+    pipeline = NetSentinelPipeline(
+        baseline_tracker=baseline,
+        model_bundle_dir=bundle_dir,
+    )
+    try:
+        out = pipeline.process_flows(flows)
+        assert out.report is not None
+        assert out.snapshot is not None
+        # Synthetic bundle declares l4_payload_only -> parity warning must be surfaced honestly
+        parity = out.snapshot.pipeline_health["feature_parity"]
+        assert parity["parity_status"] == "byte_semantics_mismatch"
+        assert parity["live_byte_semantics"] == "l3_ip_total"
+        assert any("byte-semantics mismatch" in w.lower() for w in out.warnings)
+    finally:
+        baseline.close()

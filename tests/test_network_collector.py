@@ -396,6 +396,9 @@ def test_missing_interfaces_and_platform_adapter_errors() -> None:
     assert isinstance(dep_win, CaptureDependencyError)
     assert "Npcap" in str(dep_win)
 
+    scapy_not_found = classify_capture_exception(ValueError("Interface 'Wi-Fi' not found !"), "windows", "Wi-Fi")
+    assert isinstance(scapy_not_found, InterfaceNotFoundError)
+
     generic = classify_capture_exception(RuntimeError("unexpected socket failure"), "linux", "eth0")
     assert isinstance(generic, CaptureBackendError)
 

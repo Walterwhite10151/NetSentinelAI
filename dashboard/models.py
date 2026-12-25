@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from detection.contracts import DashboardSnapshot, utc_now
 
@@ -21,7 +21,7 @@ class DashboardMode(str, Enum):
 class DeviceIdentityClassification:
     """Explicit verification classification for a device or host scope."""
 
-    tier: Literal["VERIFIED", "MAC_DERIVED", "UNVERIFIED"]
+    tier: Literal["VERIFIED", "MAC_DERIVED", "UNVERIFIED", "INTERFACE_FALLBACK"]
     label: str
     is_verified_device: bool
     reason: str
@@ -70,6 +70,9 @@ class OverviewMetrics:
     ml_available: bool
     bundle_version: str
     is_demo_data: bool
+    mac_derived_devices: int = 0
+    unverified_identities: int = 0
+    interface_fallback_scopes: int = 0
 
 
 @dataclass(frozen=True)
@@ -82,3 +85,8 @@ class DashboardState:
     live_error: str | None = None
     last_refreshed_utc: datetime = field(default_factory=utc_now)
     warnings: list[str] = field(default_factory=list)
+    capture_state: Literal["stopped", "starting", "running", "stopping", "error"] = "stopped"
+    capture_error: str | None = None
+    active_interface: str | None = None
+    available_interfaces: list[str] = field(default_factory=list)
+    collector_metrics: dict[str, Any] = field(default_factory=dict)

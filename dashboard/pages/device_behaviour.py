@@ -37,36 +37,41 @@ def render_device_behaviour_page(state: DashboardState) -> None:
         return
 
     classifications = [classify_device_identity(d) for d in devices]
-    verified_count = sum(1 for c in classifications if c.is_verified_device)
-    unverified_count = len(classifications) - verified_count
+    verified_count = sum(1 for c in classifications if c.tier == "VERIFIED")
+    mac_count = sum(1 for c in classifications if c.tier == "MAC_DERIVED")
+    unverified_only_count = sum(1 for c in classifications if c.tier == "UNVERIFIED")
+    iface_count = sum(1 for c in classifications if c.tier == "INTERFACE_FALLBACK")
     ready_count = sum(1 for d in devices if d.baseline_status == "READY")
 
     k1, k2, k3, k4 = st.columns(4)
     with k1:
-        render_metric_card("Tracked Scopes", len(devices), "Total inventory entries", accent=SOC_COLORS["blue"])
+        render_metric_card("Tracked Scopes", len(devices), f"Baselines ready: {ready_count}", accent=SOC_COLORS["blue"])
     with k2:
-        render_metric_card("Verified Devices", verified_count, "Configured ID or verified MAC", accent=SOC_COLORS["green"])
+        render_metric_card("Verified Devices", verified_count, "Explicit verified mapping only", accent=SOC_COLORS["green"])
     with k3:
         render_metric_card(
-            "Unverified Scopes",
-            unverified_count,
-            "Interface / ephemeral scopes",
-            accent=SOC_COLORS["amber"] if unverified_count else SOC_COLORS["green"],
+            "MAC-Derived",
+            mac_count,
+            "Observed L2 MAC (not verified owner)",
+            accent=SOC_COLORS["blue"],
         )
     with k4:
-        render_metric_card("Baselines Ready", ready_count, f"{len(devices) - ready_count} warming up", accent=SOC_COLORS["blue"])
+        render_metric_card(
+            "Unverified / Iface",
+            unverified_only_count + iface_count,
+            f"{unverified_only_count} unverified · {iface_count} interface fallback",
+            accent=SOC_COLORS["amber"] if (unverified_only_count + iface_count) else SOC_COLORS["green"],
+        )
 
     # Filter by verification tier
     tier_filter = st.selectbox(
         "Identity Provenance Filter",
-        ["ALL", "VERIFIED_ONLY", "UNVERIFIED_ONLY"],
+        ["ALL", "VERIFIED", "MAC_DERIVED", "UNVERIFIED", "INTERFACE_FALLBACK"],
         key="db_tier_filter",
     )
 
     for dev, cls in zip(devices, classifications):
-        if tier_filter == "VERIFIED_ONLY" and not cls.is_verified_device:
-            continue
-        if tier_filter == "UNVERIFIED_ONLY" and cls.is_verified_device:
+        if tier_filter != "ALL" and cls.tier != tier_filter:
             continue
 
         display_name = dev.device_id or dev.host_scope

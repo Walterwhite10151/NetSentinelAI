@@ -38,7 +38,7 @@ from detection.model_manager import (
     RawModelPredictions,
     TrainingConfig,
 )
-from detection.pipeline import AlertDeduplicator, NetSentinelPipeline, PipelineBatchOutput
+from detection.pipeline import AlertDeduplicator, CaptureState, NetSentinelPipeline, PipelineBatchOutput
 from detection.schema import (
     ATTACK_ONLY_CLASSES,
     CANONICAL_CLASSES,
@@ -64,6 +64,7 @@ __all__ = [
     "CANONICAL_FEATURE_NAMES",
     "CANONICAL_FEATURE_SPECS",
     "CANONICAL_SCHEMA_HASH",
+    "CaptureState",
     "CollectorProtocol",
     "DashboardConsumerProtocol",
     "DashboardSnapshot",

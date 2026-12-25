@@ -533,15 +533,26 @@ class FeatureEngineer:
                 unsupported.append("dst_port_bucket")
 
         # Feature 28: src_unique_dst_ports_window (reconstruct ONLY if src_ip + dst_port + timestamp exist!)
-        has_window_inputs = (
-            "src_ip" in df.columns
-            and dst_port_arr is not None
-            and "timestamp_utc" in df.columns
-            and int(df["timestamp_utc"].notna().sum()) > 0
+        ts_col = "timestamp_utc" if "timestamp_utc" in df.columns else ("timestamp" if "timestamp" in df.columns else None)
+        ts_sec = timestamps_to_epoch_seconds(df[ts_col]) if ts_col is not None else np.full(n, np.nan, dtype=np.float64)
+        src_ips = (
+            [str(v).strip() for v in df["src_ip"].fillna("").tolist()]
+            if "src_ip" in df.columns
+            else [""] * n
         )
-        if has_window_inputs:
-            ts_sec = timestamps_to_epoch_seconds(df["timestamp_utc"])
+        valid_window_mask = np.zeros(n, dtype=bool)
+        if "src_ip" in df.columns and dst_port_arr is not None and ts_col is not None:
+            for idx in range(n):
+                p_val = float(dst_port_arr[idx])
+                valid_window_mask[idx] = (
+                    bool(src_ips[idx])
+                    and math.isfinite(ts_sec[idx])
+                    and math.isfinite(p_val)
+                    and 0.0 <= p_val <= 65_535.0
+                )
+        valid_window_count = int(np.sum(valid_window_mask))
 
+        if valid_window_count > 0:
             # Stable chronological ordering ensures deterministic sliding-window semantics
             if self.config.sort_by_timestamp_for_window:
                 order = np.argsort(np.where(np.isnan(ts_sec), np.inf, ts_sec), kind="mergesort")
@@ -554,15 +565,14 @@ class FeatureEngineer:
                 max_ports_per_source=self.config.max_ports_per_source,
             )
             win_counts = np.full(n, np.nan, dtype=np.float64)
-            src_ips = df["src_ip"].fillna("").astype(str).tolist()
             for idx in order:
-                if math.isnan(ts_sec[idx]) or math.isnan(dst_port_arr[idx]) or not src_ips[idx]:
+                if not valid_window_mask[idx]:
                     win_counts[idx] = np.nan
                 else:
                     win_counts[idx] = float(
                         window.record_and_count(
                             src_ip=src_ips[idx],
-                            dst_port=int(dst_port_arr[idx]),
+                            dst_port=int(dst_port_arr[idx]),  # type: ignore[index]
                             timestamp_sec=float(ts_sec[idx]),
                             protocol=norm_protos[idx],
                         )
@@ -570,6 +580,11 @@ class FeatureEngineer:
             out_data["src_unique_dst_ports_window"] = win_counts
             recomputed.append("src_unique_dst_ports_window")
             window_status = "reconstructed_from_timestamped_flows"
+            if valid_window_count < n:
+                missing_w = n - valid_window_count
+                warnings.append(
+                    f"src_unique_dst_ports_window left as NaN for {missing_w}/{n} rows missing src_ip, dst_port, or timestamp."
+                )
             if "src_unique_dst_ports_window" in unsupported:
                 unsupported.remove("src_unique_dst_ports_window")
         else:

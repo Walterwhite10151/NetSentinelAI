@@ -7,10 +7,11 @@ import logging
 import queue
 import threading
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from data_pipeline.config import FeatureEngineeringConfig, PreprocessingConfig
 from data_pipeline.preprocessing import FlowPreprocessor
@@ -52,6 +53,16 @@ from detection.schema import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class CaptureState(str, Enum):
+    """Explicit lifecycle states for passive live network capture."""
+
+    STOPPED = "stopped"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    ERROR = "error"
 
 
 @dataclass(frozen=True)
@@ -254,6 +265,13 @@ class NetSentinelPipeline:
         self._stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
 
+        self._capture_lifecycle_lock = threading.RLock()
+        self._capture_state: CaptureState = CaptureState.STOPPED
+        self._capture_error: str | None = None
+        self._capture_interface: str | None = None
+        self._capture_stop_event = threading.Event()
+        self._capture_thread: threading.Thread | None = None
+
     @property
     def ml_available(self) -> bool:
         return self.detection_engine is not None and self.model_manager is not None
@@ -261,6 +279,64 @@ class NetSentinelPipeline:
     @property
     def model_load_error(self) -> str | None:
         return self._model_load_error
+
+    @property
+    def capture_state(self) -> CaptureState:
+        with self._lock:
+            return self._capture_state
+
+    @property
+    def capture_error(self) -> str | None:
+        with self._lock:
+            return self._capture_error
+
+    @property
+    def capture_interface(self) -> str | None:
+        with self._lock:
+            return self._capture_interface
+
+    @property
+    def is_capturing(self) -> bool:
+        with self._lock:
+            return self._capture_state is CaptureState.RUNNING
+
+    def _feature_parity_info(self) -> dict[str, Any]:
+        """Describe feature byte-semantics parity between loaded model bundle and live collector."""
+        if self.model_manager is None:
+            return {
+                "parity_status": "baseline_only_no_model",
+                "live_byte_semantics": "l3_ip_total",
+                "model_byte_semantics": None,
+                "warning": None,
+            }
+        raw_model_bs = self.model_manager.training_provenance.get("byte_semantics")
+        model_bs = str(raw_model_bs).strip() if raw_model_bs else None
+        if model_bs == "l3_ip_total":
+            return {
+                "parity_status": "l3_ip_total_aligned",
+                "live_byte_semantics": "l3_ip_total",
+                "model_byte_semantics": model_bs,
+                "warning": None,
+            }
+        if model_bs is not None:
+            return {
+                "parity_status": "byte_semantics_mismatch",
+                "live_byte_semantics": "l3_ip_total",
+                "model_byte_semantics": model_bs,
+                "warning": (
+                    f"Feature byte-semantics mismatch: model was trained with '{model_bs}' "
+                    "while live collector emits 'l3_ip_total' (L3+L4+payload)."
+                ),
+            }
+        return {
+            "parity_status": "unknown_model_byte_semantics",
+            "live_byte_semantics": "l3_ip_total",
+            "model_byte_semantics": None,
+            "warning": (
+                "Loaded model bundle does not declare training byte_semantics; "
+                "cannot verify parity with live 'l3_ip_total' flows."
+            ),
+        }
 
     def start(self) -> None:
         """Start optional non-blocking background flow-processing worker thread."""
@@ -284,6 +360,170 @@ class NetSentinelPipeline:
         if worker is not None and worker.is_alive():
             worker.join(timeout=max(0.1, float(timeout)))
         self._drain_pending()
+
+    def start_capture(
+        self,
+        *,
+        interface: str | None = None,
+        collector_factory: Callable[[str | None], CollectorProtocol] | None = None,
+        poll_batch_size: int = 64,
+        poll_timeout_sec: float = 0.25,
+    ) -> Any:
+        """Start passive network capture and connect collector batches to the pipeline worker."""
+        if poll_batch_size < 1:
+            raise ValueError("poll_batch_size must be >= 1.")
+        if poll_timeout_sec <= 0.0:
+            raise ValueError("poll_timeout_sec must be > 0.0.")
+
+        with self._capture_lifecycle_lock:
+            with self._lock:
+                if self._capture_state in (CaptureState.STARTING, CaptureState.RUNNING):
+                    if (
+                        self._capture_thread is not None
+                        and self._capture_thread.is_alive()
+                        and self.collector is not None
+                        and getattr(self.collector, "is_running", True)
+                    ):
+                        return getattr(self.collector, "resolved_interface", None)
+                if self._capture_state is CaptureState.STOPPING:
+                    raise RuntimeError("Capture is currently stopping; wait before restarting.")
+                self._capture_state = CaptureState.STARTING
+                self._capture_error = None
+                self._capture_stop_event.clear()
+
+            if self.collector is None:
+                if collector_factory is not None:
+                    self.collector = collector_factory(interface)
+                else:
+                    from agent.network_collector import CollectorConfig, NetworkCollector
+
+                    self.collector = NetworkCollector(
+                        config=CollectorConfig(
+                            interface=interface,
+                            idle_timeout_sec=15.0,
+                            fin_timeout_sec=2.0,
+                            expiration_poll_interval_sec=0.25,
+                        )
+                    )
+
+            self.start()
+
+            try:
+                start_fn = getattr(self.collector, "start", None)
+                iface_info = start_fn() if callable(start_fn) else getattr(self.collector, "resolved_interface", None)
+            except Exception as exc:
+                with self._lock:
+                    self._capture_state = CaptureState.ERROR
+                    self._capture_error = str(exc)
+                logger.warning("Failed to start passive capture on pipeline: %s", exc)
+                raise
+
+            resolved_name = getattr(iface_info, "name", None) or interface or getattr(
+                getattr(self.collector, "config", None), "interface", None
+            ) or "auto"
+            cap_thread = threading.Thread(
+                target=self._capture_loop,
+                args=(poll_batch_size, poll_timeout_sec),
+                name="netsentinel-capture-pump",
+                daemon=True,
+            )
+            with self._lock:
+                self._capture_interface = str(resolved_name)
+                self._capture_thread = cap_thread
+                self._capture_state = CaptureState.RUNNING
+            cap_thread.start()
+            return iface_info
+
+    def stop_capture(self, timeout: float = 3.0) -> None:
+        """Stop passive capture, flush active collector flows, and drain pipeline worker cleanly."""
+        with self._capture_lifecycle_lock:
+            with self._lock:
+                cap_thread = self._capture_thread
+                collector = self.collector
+                already_idle = (
+                    self._capture_state in (CaptureState.STOPPED, CaptureState.ERROR)
+                    and (cap_thread is None or not cap_thread.is_alive())
+                    and (collector is None or not getattr(collector, "is_running", False))
+                )
+                if already_idle:
+                    self._capture_thread = None
+                    return
+                self._capture_state = CaptureState.STOPPING
+                self._capture_stop_event.set()
+                self._capture_thread = None
+
+            stop_error: str | None = None
+            if collector is not None and hasattr(collector, "stop"):
+                try:
+                    collector.stop()
+                except Exception as exc:
+                    stop_error = f"Collector stop error: {exc}"
+                    logger.warning("%s", stop_error)
+
+            if cap_thread is not None and cap_thread.is_alive():
+                cap_thread.join(timeout=max(0.1, float(timeout)))
+
+            if collector is not None:
+                for _ in range(20):
+                    try:
+                        tail_flows = collector.collect_batch(max_flows=500, timeout_sec=0.05)
+                    except Exception:
+                        break
+                    if not tail_flows:
+                        break
+                    self.submit_flows(tail_flows)
+
+            self.stop(timeout=timeout)
+
+            with self._lock:
+                if stop_error is not None:
+                    self._capture_state = CaptureState.ERROR
+                    self._capture_error = stop_error
+                else:
+                    self._capture_state = CaptureState.STOPPED
+
+    def shutdown(self, timeout: float = 3.0, close_baseline: bool = False) -> None:
+        """Gracefully stop capture, drain worker queues, and optionally close baseline SQLite DB."""
+        self.stop_capture(timeout=timeout)
+        self.stop(timeout=timeout)
+        if close_baseline and self.baseline_tracker is not None:
+            self.baseline_tracker.close()
+
+    def _capture_loop(self, poll_batch_size: int, poll_timeout_sec: float) -> None:
+        collector = self.collector
+        if collector is None:
+            return
+        while not self._capture_stop_event.is_set():
+            try:
+                flows = collector.collect_batch(
+                    max_flows=poll_batch_size,
+                    timeout_sec=poll_timeout_sec,
+                )
+            except Exception as exc:
+                if not self._capture_stop_event.is_set():
+                    with self._lock:
+                        self._capture_state = CaptureState.ERROR
+                        self._capture_error = f"Capture polling error: {exc}"
+                    logger.warning("Capture polling failed: %s", exc)
+                break
+
+            if flows:
+                self.submit_flows(flows)
+
+            if not self._capture_stop_event.is_set() and hasattr(collector, "is_running"):
+                if not getattr(collector, "is_running", True):
+                    err_detail = "Collector stopped unexpectedly."
+                    if hasattr(collector, "get_metrics"):
+                        try:
+                            metrics = collector.get_metrics()
+                            if getattr(metrics, "last_error", None):
+                                err_detail = str(metrics.last_error)
+                        except Exception:
+                            pass
+                    with self._lock:
+                        self._capture_state = CaptureState.ERROR
+                        self._capture_error = err_detail
+                    break
 
     def submit_flows(self, raw_flows: Sequence[RawNetworkFlow]) -> bool:
         """Enqueue flows for non-blocking background inference (bounded queue)."""
@@ -335,6 +575,9 @@ class NetSentinelPipeline:
         flow_by_id = {f.flow_id: f for f in raw_flows}
         meta_by_id = {m.flow_id: m for m in batch.records}
         warnings: list[str] = []
+        parity_info = self._feature_parity_info()
+        if parity_info.get("warning"):
+            warnings.append(str(parity_info["warning"]))
 
         if self.detection_engine is not None:
             report = self.detection_engine.analyze_batch(batch, update_baseline=update_baseline)
@@ -600,10 +843,13 @@ class NetSentinelPipeline:
             "ood_out_of_range_ratio": result.model_outputs.ood_out_of_range_ratio if ml_available else None,
         }
 
+        parity_info = self._feature_parity_info()
         feat_meta: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "schema_hash": CANONICAL_SCHEMA_HASH,
             "byte_semantics": "l3_ip_total" if raw_flow is not None else "unknown",
+            "parity_status": parity_info["parity_status"],
+            "model_byte_semantics": parity_info["model_byte_semantics"],
         }
         if raw_flow is not None:
             feat_meta.update(
@@ -654,6 +900,15 @@ class NetSentinelPipeline:
 
     def get_dashboard_snapshot(self, activity_limit: int = 100, incident_limit: int = 100) -> DashboardSnapshot:
         """Build a unified typed DashboardSnapshot from bounded internal buffers and SQLite baselines."""
+        parity_info = self._feature_parity_info()
+        collector_metrics_dict: dict[str, Any] | None = None
+        if self.collector is not None and hasattr(self.collector, "get_metrics"):
+            try:
+                cm = self.collector.get_metrics()
+                collector_metrics_dict = asdict(cm) if is_dataclass(cm) else dict(cm)
+            except Exception:
+                collector_metrics_dict = None
+
         with self._lock:
             activity = list(self._activity_buffer)[-activity_limit:]
             activity.reverse()
@@ -661,7 +916,7 @@ class NetSentinelPipeline:
             id_sources = dict(self._last_identity_source_by_scope)
             dev_ids = dict(self._last_device_id_by_scope)
             ver_macs = dict(self._last_verified_mac_by_scope)
-            health = {
+            health: dict[str, Any] = {
                 "batches_processed": self._batches_processed,
                 "flows_processed": self._flows_processed,
                 "batches_dropped_queue_full": self._batches_dropped_queue_full,
@@ -669,7 +924,13 @@ class NetSentinelPipeline:
                 "inference_errors": self._inference_errors,
                 "deduplicated_alerts": self.deduplicator.deduplicated_count,
                 "model_load_error": self._model_load_error,
+                "capture_state": self._capture_state.value,
+                "capture_error": self._capture_error,
+                "capture_interface": self._capture_interface,
+                "feature_parity": parity_info,
             }
+            if collector_metrics_dict is not None:
+                health["collector_metrics"] = collector_metrics_dict
 
         device_inventory: list[DeviceProfileSummary] = []
         if self.baseline_tracker is not None:

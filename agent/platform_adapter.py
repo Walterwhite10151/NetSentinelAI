@@ -439,16 +439,20 @@ def classify_capture_exception(exc: Exception, os_name: str, interface: str) -> 
             f"Permission denied capturing on interface '{interface}' ({os_name}): {msg}. {remedy}"
         )
 
-    if any(
-        token in lower
-        for token in (
-            "no such device",
-            "no such file or directory",
-            "unknown interface",
-            "interface not found",
-            "cannot find interface",
-            "device not found",
+    if (
+        any(
+            token in lower
+            for token in (
+                "no such device",
+                "no such file or directory",
+                "unknown interface",
+                "interface not found",
+                "cannot find interface",
+                "device not found",
+                "is not a valid interface",
+            )
         )
+        or re.search(r"interface\s+.+\s+not found", lower) is not None
     ):
         return InterfaceNotFoundError(f"Interface '{interface}' is unavailable on {os_name}: {msg}")
 
@@ -656,12 +660,36 @@ class PlatformAdapter:
             try:
                 from scapy.arch.windows import get_windows_if_list  # type: ignore[import-untyped]
 
-                for entry in get_windows_if_list():
+                try:
+                    raw_if_list = [str(item) for item in get_if_list()]
+                except Exception:
+                    raw_if_list = []
+
+                npf_entries = [x.lower() for x in raw_if_list if "\\device\\npf_" in x.lower()]
+                has_npf_filter = bool(npf_entries)
+                has_npf_loopback = any("npf_loopback" in x for x in npf_entries)
+                filter_markers = (
+                    "-wfp native mac layer",
+                    "-npcap packet driver",
+                    "-qos packet scheduler",
+                    "-wfp 802.3 mac layer",
+                )
+
+                win_entries = list(get_windows_if_list())
+                for entry in win_entries:
                     name = str(entry.get("name") or entry.get("guid") or "")
                     if not name:
                         continue
                     ips = tuple(str(ip) for ip in entry.get("ips", []) if ip)
+                    guid = str(entry.get("guid") or "").strip().lower()
                     is_loop = "loopback" in name.lower() or any(ip in ("127.0.0.1", "::1") for ip in ips)
+                    if has_npf_filter:
+                        guid_match = bool(guid and any(guid in x for x in npf_entries))
+                        loop_match = is_loop and has_npf_loopback
+                        if not guid_match and not loop_match:
+                            continue
+                    if not ips and any(marker in name.lower() for marker in filter_markers):
+                        continue
                     results.append(
                         InterfaceInfo(
                             name=name,

@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from agent.network_collector import CollectorConfig, NetworkCollector
+from agent.platform_adapter import InterfaceInfo, PlatformAdapter
 from dashboard.models import (
     AIRRCompatibilityRecord,
     DashboardMode,
@@ -18,6 +20,7 @@ from dashboard.models import (
 )
 from detection.contracts import (
     BatchDetectionReport,
+    CollectorProtocol,
     DashboardConsumerProtocol,
     DashboardSnapshot,
     DeviceProfileSummary,
@@ -28,14 +31,20 @@ from detection.contracts import (
     utc_now,
 )
 from detection.dashboard_fixtures import build_sample_dashboard_snapshot
-from detection.pipeline import NetSentinelPipeline
+from detection.local_baseline import LocalBaselineTracker
+from detection.pipeline import CaptureState, NetSentinelPipeline
 from detection.schema import Severity, Verdict
 
 logger = logging.getLogger(__name__)
 
-_VERIFIED_IDENTITY_SOURCES = frozenset({"configured_device_id", "verified_dhcp_alias"})
-_MAC_DERIVED_SOURCES = frozenset({"mac_derived"})
-_UNVERIFIED_PREFIXES = ("interface:", "ephemeral:", "unknown:")
+_VERIFIED_IDENTITY_SOURCES = frozenset(
+    {"configured_device_id", "verified_dhcp_alias", "dhcp_rebound_alias", "verified_alias"}
+)
+_MAC_DERIVED_SOURCES = frozenset({"mac_derived", "mac_randomized_warning"})
+_INTERFACE_FALLBACK_SOURCES = frozenset(
+    {"interface_fallback", "interface_fallback_unverified", "missing_identity_fallback", "interface"}
+)
+_INTERFACE_FALLBACK_SCOPES = frozenset({"global", "default", "unidentified_device"})
 
 
 class BoundedDashboardConsumer(DashboardConsumerProtocol):
@@ -68,52 +77,54 @@ class BoundedDashboardConsumer(DashboardConsumerProtocol):
 
 
 def classify_device_identity(profile: DeviceProfileSummary) -> DeviceIdentityClassification:
-    """Distinguish verified device identities from MAC-derived or interface-level scopes."""
-    scope_lower = profile.host_scope.lower()
-    src = (profile.identity_source or "").lower()
+    """Classify device identity strictly across 4 tiers: VERIFIED, MAC_DERIVED, UNVERIFIED, INTERFACE_FALLBACK.
 
-    if any(scope_lower.startswith(prefix) for prefix in _UNVERIFIED_PREFIXES) or src in (
-        "interface_fallback",
-        "ephemeral_ip",
-        "unknown",
-        "unspecified",
+    A MAC observation alone or collector default_device_id alone (SEC-04) never establishes verified ownership.
+    """
+    scope_lower = profile.host_scope.strip().lower()
+    src = (profile.identity_source or "").strip().lower()
+
+    if (
+        scope_lower.startswith("interface:")
+        or scope_lower in _INTERFACE_FALLBACK_SCOPES
+        or src in _INTERFACE_FALLBACK_SOURCES
     ):
         return DeviceIdentityClassification(
-            tier="UNVERIFIED",
-            label="Unverified / Interface Scope",
+            tier="INTERFACE_FALLBACK",
+            label="Interface / Fallback Scope",
             is_verified_device=False,
-            reason=f"Scope '{profile.host_scope}' ({profile.identity_source}) is not a verified device identity.",
+            reason=f"Scope '{profile.host_scope}' ({profile.identity_source}) is an interface-level fallback, not a device.",
         )
 
-    if src in _VERIFIED_IDENTITY_SOURCES and (profile.device_id or profile.verified_mac):
-        return DeviceIdentityClassification(
-            tier="VERIFIED",
-            label="Verified Device",
-            is_verified_device=True,
-            reason=f"Identity backed by {profile.identity_source}.",
-        )
-
-    if src in _MAC_DERIVED_SOURCES and profile.verified_mac:
+    if src in _MAC_DERIVED_SOURCES or (
+        scope_lower.startswith("mac:") and src not in _VERIFIED_IDENTITY_SOURCES
+    ):
         return DeviceIdentityClassification(
             tier="MAC_DERIVED",
             label="MAC-Derived Identity",
-            is_verified_device=True,
-            reason="Identity derived from observed source MAC address.",
+            is_verified_device=False,
+            reason=(
+                f"Identity derived solely from observed L2 MAC ({profile.identity_source}); "
+                "MAC observation alone does not establish verified device ownership."
+            ),
         )
 
-    if profile.device_id and profile.verified_mac:
+    has_verified_anchor = bool(profile.device_id and profile.device_id.strip()) or scope_lower.startswith(
+        "device:"
+    )
+    if src in _VERIFIED_IDENTITY_SOURCES and has_verified_anchor:
         return DeviceIdentityClassification(
             tier="VERIFIED",
             label="Verified Device",
             is_verified_device=True,
-            reason=f"Explicit device ID with verified MAC ({profile.identity_source}).",
+            reason=f"Explicit verified device mapping backed by {profile.identity_source}.",
         )
 
     return DeviceIdentityClassification(
         tier="UNVERIFIED",
-        label="Unverified Scope",
+        label="Unverified Identity",
         is_verified_device=False,
-        reason=f"Insufficient identity provenance ({profile.identity_source}).",
+        reason=f"Unverified or ambiguous identity provenance ({profile.identity_source or 'unspecified'}).",
     )
 
 
@@ -153,12 +164,20 @@ def compute_overview_metrics(
         )
 
     verified = 0
-    unverified = 0
+    mac_derived = 0
+    unverified_id = 0
+    iface_fallback = 0
     for dev in snapshot.device_inventory:
-        if classify_device_identity(dev).is_verified_device:
+        cls = classify_device_identity(dev)
+        if cls.tier == "VERIFIED":
             verified += 1
+        elif cls.tier == "MAC_DERIVED":
+            mac_derived += 1
+        elif cls.tier == "INTERFACE_FALLBACK":
+            iface_fallback += 1
         else:
-            unverified += 1
+            unverified_id += 1
+    unverified = mac_derived + unverified_id + iface_fallback
 
     flows_processed = int(
         snapshot.pipeline_health.get("flows_processed", len(snapshot.recent_activity))
@@ -213,6 +232,9 @@ def compute_overview_metrics(
         ml_available=snapshot.ml_available,
         bundle_version=bundle_ver,
         is_demo_data=is_demo_data,
+        mac_derived_devices=mac_derived,
+        unverified_identities=unverified_id,
+        interface_fallback_scopes=iface_fallback,
     )
 
 
@@ -374,15 +396,27 @@ class DashboardDataService:
         mode: DashboardMode = DashboardMode.DEMO,
         pipeline: NetSentinelPipeline | None = None,
         pipeline_factory: Callable[[], NetSentinelPipeline] | None = None,
+        collector_factory: Callable[[str | None], CollectorProtocol] | None = None,
+        platform_adapter: PlatformAdapter | None = None,
+        baseline_db_path: str | Path | None = None,
+        interface: str | None = None,
+        auto_start_capture: bool = True,
         activity_limit: int = 250,
         incident_limit: int = 250,
     ) -> None:
         self._mode = mode
         self._pipeline = pipeline
         self._pipeline_factory = pipeline_factory
+        self._collector_factory = collector_factory
+        self._platform_adapter = platform_adapter or PlatformAdapter()
+        self._baseline_db_path = Path(baseline_db_path) if baseline_db_path is not None else (Path("data") / "netsentinel_live_baseline.db")
+        self._selected_interface = interface
+        self._auto_start_capture = bool(auto_start_capture)
         self._activity_limit = max(1, min(int(activity_limit), 1000))
         self._incident_limit = max(1, min(int(incident_limit), 1000))
         self._live_error: str | None = None
+        self._capture_error: str | None = None
+        self._owned_baseline: LocalBaselineTracker | None = None
         self._consumer = BoundedDashboardConsumer()
 
         if self._mode is DashboardMode.LIVE and self._pipeline is None:
@@ -397,6 +431,16 @@ class DashboardDataService:
         return self._live_error
 
     @property
+    def capture_error(self) -> str | None:
+        if self._pipeline is not None and self._pipeline.capture_error:
+            return self._pipeline.capture_error
+        return self._capture_error
+
+    @property
+    def selected_interface(self) -> str | None:
+        return self._selected_interface
+
+    @property
     def pipeline(self) -> NetSentinelPipeline | None:
         return self._pipeline
 
@@ -404,42 +448,173 @@ class DashboardDataService:
     def consumer(self) -> BoundedDashboardConsumer:
         return self._consumer
 
+    def list_available_interfaces(self) -> list[InterfaceInfo]:
+        """Discover passive capture interfaces on the host OS without raising on adapter errors."""
+        try:
+            return self._platform_adapter.list_interfaces()
+        except Exception as exc:
+            logger.warning("Interface discovery failed: %s", exc)
+            return []
+
+    def set_interface(self, interface: str | None) -> None:
+        """Select the target interface for live network capture."""
+        cleaned = interface.strip() if interface and interface.strip() else None
+        self._selected_interface = None if cleaned in (None, "auto", "Auto-select") else cleaned
+
     def set_mode(self, mode: DashboardMode) -> DashboardState:
         """Switch explicitly between DEMO and LIVE mode without silent fallback."""
+        previous_mode = self._mode
         self._mode = mode
-        if mode is DashboardMode.LIVE and self._pipeline is None:
+        if mode is DashboardMode.DEMO:
+            if previous_mode is DashboardMode.LIVE:
+                self.stop_live_capture()
+            return self.get_state()
+
+        if self._pipeline is None:
             self._initialize_live_pipeline()
+        elif (
+            self._auto_start_capture
+            and self._pipeline.collector is not None
+            and self._pipeline.capture_state is CaptureState.STOPPED
+        ):
+            self._start_pipeline_capture(self._pipeline, interface=self._selected_interface)
         return self.get_state()
 
     def attach_pipeline(self, pipeline: NetSentinelPipeline) -> None:
         """Attach a pre-initialized NetSentinelPipeline for LIVE mode."""
         self._pipeline = pipeline
         self._live_error = None
+        self._capture_error = pipeline.capture_error
         if self._consumer not in pipeline.dashboard_consumers:
             pipeline.dashboard_consumers.append(self._consumer)
 
+    def _create_collector(self, interface: str | None) -> CollectorProtocol:
+        if self._collector_factory is not None:
+            return self._collector_factory(interface)
+        return NetworkCollector(
+            config=CollectorConfig(
+                interface=interface,
+                idle_timeout_sec=15.0,
+                fin_timeout_sec=2.0,
+                expiration_poll_interval_sec=0.25,
+            ),
+            platform_adapter=self._platform_adapter,
+        )
+
+    def _start_pipeline_capture(
+        self,
+        pipeline: NetSentinelPipeline,
+        *,
+        interface: str | None,
+    ) -> None:
+        try:
+            pipeline.start_capture(
+                interface=interface,
+                collector_factory=self._create_collector,
+            )
+            self._capture_error = None
+        except Exception as exc:
+            self._capture_error = str(exc)
+            logger.warning("Live network capture failed to start: %s", exc)
+
     def _initialize_live_pipeline(self) -> None:
-        """Attempt live pipeline initialization; record explicit error on failure."""
+        """Attempt live pipeline + passive collector initialization; record explicit error on failure."""
         try:
             if self._pipeline_factory is not None:
                 pipe = self._pipeline_factory()
             else:
+                if self._owned_baseline is not None:
+                    self._owned_baseline.close()
+                    self._owned_baseline = None
+                baseline = LocalBaselineTracker(db_path=self._baseline_db_path)
+                self._owned_baseline = baseline
+                collector = self._create_collector(self._selected_interface)
                 pipe = NetSentinelPipeline(
+                    collector=collector,
+                    baseline_tracker=baseline,
                     auto_discover_models=True,
                     dashboard_consumers=[self._consumer],
                 )
             self._pipeline = pipe
             self._live_error = None
+            if self._consumer not in pipe.dashboard_consumers:
+                pipe.dashboard_consumers.append(self._consumer)
+            if self._auto_start_capture and pipe.collector is not None:
+                self._start_pipeline_capture(pipe, interface=self._selected_interface)
         except Exception as exc:
             self._pipeline = None
             self._live_error = f"Live pipeline initialization failed: {exc}"
+            self._capture_error = str(exc)
             logger.warning("%s", self._live_error)
 
+    def start_live_capture(self, interface: str | None = None) -> DashboardState:
+        """Explicitly start (or restart on a selected interface) passive live capture in LIVE mode."""
+        if self._mode is not DashboardMode.LIVE:
+            self._capture_error = "Live capture can only be started in LIVE mode."
+            return self.get_state()
+
+        if interface is not None:
+            self.set_interface(interface)
+
+        if self._pipeline is None:
+            prev_auto = self._auto_start_capture
+            self._auto_start_capture = False
+            try:
+                self._initialize_live_pipeline()
+            finally:
+                self._auto_start_capture = prev_auto
+            if self._pipeline is None:
+                return self.get_state()
+
+        pipe = self._pipeline
+        if pipe.capture_state in (CaptureState.STARTING, CaptureState.RUNNING):
+            current_iface = pipe.capture_interface
+            requested = self._selected_interface
+            if requested is None or requested == current_iface:
+                return self.get_state()
+            pipe.stop_capture()
+
+        if pipe.collector is None or (
+            getattr(getattr(pipe.collector, "config", None), "interface", None) != self._selected_interface
+        ):
+            pipe.collector = self._create_collector(self._selected_interface)
+
+        self._start_pipeline_capture(pipe, interface=self._selected_interface)
+        return self.get_state()
+
+    def stop_live_capture(self) -> DashboardState:
+        """Explicitly stop passive live capture and flush buffered flows."""
+        if self._pipeline is not None:
+            try:
+                self._pipeline.stop_capture()
+            except Exception as exc:
+                self._capture_error = f"Failed to stop capture cleanly: {exc}"
+                logger.warning("%s", self._capture_error)
+        return self.get_state()
+
     def retry_live_initialization(self) -> DashboardState:
-        """Explicitly retry live pipeline initialization."""
+        """Explicitly retry live pipeline and collector initialization."""
+        self.shutdown()
         self._pipeline = None
         self._initialize_live_pipeline()
         return self.get_state()
+
+    def shutdown(self) -> None:
+        """Release live capture, background workers, and owned baseline storage cleanly."""
+        if self._pipeline is not None:
+            try:
+                self._pipeline.stop_capture()
+            except Exception as exc:
+                logger.warning("Error stopping capture during shutdown: %s", exc)
+            try:
+                self._pipeline.stop()
+            except Exception as exc:
+                logger.warning("Error stopping pipeline worker during shutdown: %s", exc)
+        if self._owned_baseline is not None:
+            try:
+                self._owned_baseline.close()
+            finally:
+                self._owned_baseline = None
 
     def get_state(self) -> DashboardState:
         """Retrieve the current DashboardState for the active mode.
@@ -456,7 +631,14 @@ class DashboardDataService:
                 live_error=None,
                 last_refreshed_utc=utc_now(),
                 warnings=["DEMO MODE active: displaying deterministic M1 fixture data."],
+                capture_state="stopped",
+                capture_error=None,
+                active_interface=None,
+                available_interfaces=[],
+                collector_metrics={},
             )
+
+        iface_names = [i.name for i in self.list_available_interfaces()]
 
         if self._pipeline is None:
             return DashboardState(
@@ -465,6 +647,11 @@ class DashboardDataService:
                 is_live_ready=False,
                 live_error=self._live_error or "Live pipeline is not initialized.",
                 last_refreshed_utc=utc_now(),
+                capture_state="error",
+                capture_error=self._capture_error or self._live_error,
+                active_interface=self._selected_interface,
+                available_interfaces=iface_names,
+                collector_metrics={},
             )
 
         try:
@@ -476,6 +663,14 @@ class DashboardDataService:
             if not snapshot.ml_available:
                 err_detail = self._pipeline.model_load_error or "No trained model bundle loaded."
                 warnings.append(f"ML unavailable — running in passive local-baseline-only mode ({err_detail}).")
+            parity_info = snapshot.pipeline_health.get("feature_parity", {})
+            if isinstance(parity_info, dict) and parity_info.get("warning"):
+                warnings.append(str(parity_info["warning"]))
+            cap_state = self._pipeline.capture_state.value
+            cap_err = self._pipeline.capture_error or self._capture_error
+            if cap_state == "error" and cap_err:
+                warnings.append(f"Live capture error: {cap_err}")
+            coll_metrics = snapshot.pipeline_health.get("collector_metrics", {})
             return DashboardState(
                 mode=DashboardMode.LIVE,
                 snapshot=snapshot,
@@ -483,6 +678,11 @@ class DashboardDataService:
                 live_error=None,
                 last_refreshed_utc=utc_now(),
                 warnings=warnings,
+                capture_state=cap_state,  # type: ignore[arg-type]
+                capture_error=cap_err,
+                active_interface=self._pipeline.capture_interface or self._selected_interface,
+                available_interfaces=iface_names,
+                collector_metrics=dict(coll_metrics) if isinstance(coll_metrics, dict) else {},
             )
         except Exception as exc:
             err_msg = f"Failed to retrieve live pipeline snapshot: {exc}"
@@ -493,6 +693,11 @@ class DashboardDataService:
                 is_live_ready=False,
                 live_error=err_msg,
                 last_refreshed_utc=utc_now(),
+                capture_state="error",
+                capture_error=err_msg,
+                active_interface=self._selected_interface,
+                available_interfaces=iface_names,
+                collector_metrics={},
             )
 
     def get_model_metadata(self) -> ModelBundleMetadata | None:
