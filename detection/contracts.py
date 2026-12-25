@@ -285,6 +285,9 @@ class DecisionBreakdown(BaseModel):
     triggered_gates: list[str]
     reasons: list[str]
     passive_only: bool = True
+    session_context_status: str | None = None
+    parent_session_flow_id: str | None = None
+    correlated_incident_key: str | None = None
 
 
 class FeatureContribution(BaseModel):

@@ -665,6 +665,8 @@ def iter_raw_flows_from_pcap(
     pkt_count = 0
     emitted_count = 0
     use_scapy_fallback = False
+    flush_interval_sec = max(1.0, min(15.0, float(idle_timeout_sec) * 0.25))
+    last_flush_ts: float | None = None
 
     with raw_reader_cls(str(path)) as reader:
         linktype = int(getattr(reader, "linktype", 1) or 1)
@@ -695,7 +697,13 @@ def iter_raw_flows_from_pcap(
                         emitted_count += 1
                         if max_flows is not None and emitted_count >= max_flows:
                             return
-                    if flush_every_n_packets > 0 and pkt_count % flush_every_n_packets == 0:
+                    if last_flush_ts is None:
+                        last_flush_ts = parsed.timestamp
+                    if (
+                        (flush_every_n_packets > 0 and pkt_count % flush_every_n_packets == 0)
+                        or (parsed.timestamp - last_flush_ts) >= flush_interval_sec
+                    ):
+                        last_flush_ts = parsed.timestamp
                         for flow in aggregator.flush_expired(now=parsed.timestamp):
                             yield flow
                             emitted_count += 1
@@ -716,7 +724,13 @@ def iter_raw_flows_from_pcap(
                         emitted_count += 1
                         if max_flows is not None and emitted_count >= max_flows:
                             return
-                    if flush_every_n_packets > 0 and pkt_count % flush_every_n_packets == 0:
+                    if last_flush_ts is None:
+                        last_flush_ts = parsed.timestamp
+                    if (
+                        (flush_every_n_packets > 0 and pkt_count % flush_every_n_packets == 0)
+                        or (parsed.timestamp - last_flush_ts) >= flush_interval_sec
+                    ):
+                        last_flush_ts = parsed.timestamp
                         for flow in aggregator.flush_expired(now=parsed.timestamp):
                             yield flow
                             emitted_count += 1

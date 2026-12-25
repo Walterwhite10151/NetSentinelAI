@@ -22,6 +22,7 @@ from detection.decision_engine import DecisionEngine
 from detection.explainability import ShapExplainer
 from detection.local_baseline import LocalBaselineTracker
 from detection.model_manager import ModelManager
+from detection.session_context import SessionContextTracker, is_teardown_fragment
 from detection.schema import (
     CANONICAL_FEATURE_NAMES,
     SCHEMA_VERSION,
@@ -45,6 +46,8 @@ class DetectionEngine:
         explainer: ShapExplainer | None = None,
         explain_mode: Literal["flagged_only", "all", "none"] = "flagged_only",
         top_k_features: int = 5,
+        session_context_tracker: SessionContextTracker | None = None,
+        enable_session_context: bool = True,
     ) -> None:
         self.model_manager = model_manager
         self.baseline_tracker = baseline_tracker
@@ -52,6 +55,11 @@ class DetectionEngine:
         self.explainer = explainer or ShapExplainer(model_manager)
         self.explain_mode = explain_mode
         self.top_k_features = top_k_features
+        self.session_context_tracker: SessionContextTracker | None = (
+            session_context_tracker
+            if session_context_tracker is not None
+            else (SessionContextTracker() if enable_session_context else None)
+        )
 
     def _prepare_batch(
         self,
@@ -206,11 +214,17 @@ class DetectionEngine:
                 explanation=explanation,
             )
 
-        # Process valid rows
+        # Process valid rows in chronological flow order so closed sessions correlate cleanly
         baseline_updates_to_commit: list[tuple[Any, ...]] = []
+        baseline_update_indices: list[int] = []
         explain_targets: list[tuple[int, int, Verdict, str | None, float, list[str]]] = []
 
-        for valid_slot, idx in enumerate(valid_indices):
+        ordered_valid = sorted(
+            enumerate(valid_indices),
+            key=lambda pair: (records[pair[1]].timestamp_utc.timestamp(), pair[0]),
+        )
+
+        for valid_slot, idx in ordered_valid:
             meta = records[idx]
             row_vec = X[idx]
             if self.baseline_tracker is not None:
@@ -245,32 +259,119 @@ class DetectionEngine:
                 baseline_assessment=baseline_ctx,
             )
 
-            if update_baseline and self.baseline_tracker is not None:
+            verdict = decision.verdict
+            attack_category = decision.attack_category
+            severity = decision.severity
+            action = decision.recommended_action
+            confidence = decision.calibrated_confidence
+            uncertainty = decision.uncertainty_score
+            breakdown = decision.decision_breakdown
+            allow_baseline_update = update_baseline
+
+            if self.session_context_tracker is not None:
+                is_frag = is_teardown_fragment(row_vec, meta)
+                if is_frag:
+                    # Pure 1-2 packet teardown stubs never contaminate baseline Welford accumulators
+                    allow_baseline_update = False
+                    ctx, ctx_status, delta_sec = self.session_context_tracker.lookup_teardown_context(
+                        metadata=meta
+                    )
+                    if ctx is not None:
+                        verdict = ctx.verdict
+                        attack_category = ctx.attack_category
+                        severity = ctx.severity
+                        action = ctx.recommended_action
+                        confidence = ctx.calibrated_confidence
+                        uncertainty = max(uncertainty, ctx.uncertainty_score)
+                        gates = list(breakdown.triggered_gates)
+                        for g in ("SESSION_TEARDOWN_CONTINUATION", "SESSION_CONTEXT_INHERITED"):
+                            if g not in gates:
+                                gates.append(g)
+                        reasons = list(breakdown.reasons)
+                        reasons.append(
+                            f"TCP teardown fragment ({ctx_status}, delta={(delta_sec or 0.0)*1000.0:.3f}ms) "
+                            f"correlated on exact 5-tuple to parent closed session '{ctx.session_flow_id}' "
+                            f"(parent verdict={ctx.verdict.value}, category={ctx.attack_category}); "
+                            f"original flow directionality and raw model score "
+                            f"({decision.model_outputs.weighted_binary_attack_prob:.3f}) preserved."
+                        )
+                        breakdown = breakdown.model_copy(
+                            update={
+                                "triggered_gates": gates,
+                                "reasons": reasons,
+                                "session_context_status": "inherited_session",
+                                "parent_session_flow_id": ctx.session_flow_id,
+                                "correlated_incident_key": ctx.incident_key,
+                            }
+                        )
+                    elif meta.identity_status == "unverified_midstream":
+                        verdict = Verdict.UNCERTAIN_REVIEW
+                        attack_category = None
+                        severity = Severity.LOW
+                        action = RecommendedAction.MONITOR
+                        confidence = min(0.35, max(0.05, confidence))
+                        uncertainty = max(0.75, uncertainty)
+                        gates = list(breakdown.triggered_gates)
+                        if "MISSING_SESSION_CONTEXT_UNCERTAIN" not in gates:
+                            gates.append("MISSING_SESSION_CONTEXT_UNCERTAIN")
+                        if ctx_status == "expired" and "EXPIRED_SESSION_CONTEXT" not in gates:
+                            gates.append("EXPIRED_SESSION_CONTEXT")
+                        reasons = list(breakdown.reasons)
+                        reasons.append(
+                            f"Unpaired 1-2 packet midstream TCP fragment ({ctx_status}) lacks prior closed "
+                            "session context; marked UNCERTAIN_REVIEW rather than fabricating attack or benign proof."
+                        )
+                        breakdown = breakdown.model_copy(
+                            update={
+                                "triggered_gates": gates,
+                                "reasons": reasons,
+                                "session_context_status": (
+                                    "expired_context_uncertain"
+                                    if ctx_status == "expired"
+                                    else "missing_context_uncertain"
+                                ),
+                            }
+                        )
+                else:
+                    self.session_context_tracker.record_session(
+                        metadata=meta,
+                        feature_vector=row_vec,
+                        resolved_scope=resolved_scope,
+                        verdict=verdict,
+                        attack_category=attack_category,
+                        severity=severity,
+                        recommended_action=action,
+                        calibrated_confidence=confidence,
+                        uncertainty_score=uncertainty,
+                    )
+
+            if allow_baseline_update and self.baseline_tracker is not None:
                 baseline_updates_to_commit.append(
                     (
                         row_vec,
                         resolved_scope,
-                        decision.verdict,
+                        verdict,
                         float(raw_preds.isolation_forest_score[valid_slot]),
                         float(raw_preds.ood_distance[valid_slot]),
                         meta.timestamp_utc,
                         meta,
                     )
                 )
+                baseline_update_indices.append(idx)
 
-            if self._should_explain(decision.verdict):
+            if self._should_explain(verdict):
                 explain_targets.append(
                     (
                         idx,
                         valid_slot,
-                        decision.verdict,
-                        decision.attack_category,
+                        verdict,
+                        attack_category,
                         float(raw_preds.ood_distance[valid_slot]),
                         list(baseline_ctx.drifted_features),
                     )
                 )
 
-            verdict_counter[decision.verdict.value] += 1
+            verdict_counter[verdict.value] += 1
             results[idx] = DetectionResult(
                 flow_id=meta.flow_id,
                 timestamp_utc=meta.timestamp_utc,
@@ -280,15 +381,15 @@ class DetectionEngine:
                 dst_port=meta.dst_port,
                 protocol=meta.protocol,
                 host_scope=resolved_scope,
-                verdict=decision.verdict,
-                attack_category=decision.attack_category,
-                severity=decision.severity,
-                recommended_action=decision.recommended_action,
-                calibrated_confidence=round(decision.calibrated_confidence, 4),
-                uncertainty_score=round(decision.uncertainty_score, 4),
+                verdict=verdict,
+                attack_category=attack_category,
+                severity=severity,
+                recommended_action=action,
+                calibrated_confidence=round(confidence, 4),
+                uncertainty_score=round(uncertainty, 4),
                 model_outputs=decision.model_outputs,
                 baseline_context=baseline_ctx,
-                decision_breakdown=decision.decision_breakdown,
+                decision_breakdown=breakdown,
                 explanation=None,
             )
 
@@ -312,7 +413,7 @@ class DetectionEngine:
         # Execute batched safe baseline updates in a single SQLite transaction
         if update_baseline and self.baseline_tracker is not None and baseline_updates_to_commit:
             updated_flags = self.baseline_tracker.update_batch_if_safe(baseline_updates_to_commit)
-            for orig_idx, was_upd in zip(valid_indices, updated_flags):
+            for orig_idx, was_upd in zip(baseline_update_indices, updated_flags):
                 if was_upd:
                     orig_res = results[orig_idx]
                     assert orig_res is not None

@@ -100,6 +100,8 @@ class AlertDeduplicator:
 
     @staticmethod
     def make_incident_key(result: DetectionResult) -> str:
+        if result.decision_breakdown.correlated_incident_key:
+            return result.decision_breakdown.correlated_incident_key
         cat = result.attack_category or "NONE"
         return f"{result.host_scope}|{result.verdict.value}|{cat}|{result.dst_ip}:{result.dst_port}|{result.protocol}"
 
