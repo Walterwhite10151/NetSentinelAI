@@ -241,6 +241,8 @@ def compute_overview_metrics(
         pending_batches=int(snapshot.pipeline_health.get("pending_batches", 0)),
         queue_high_water_mark=int(snapshot.pipeline_health.get("queue_high_water_mark", 0)),
         processing_errors=int(snapshot.pipeline_health.get("processing_errors", snapshot.pipeline_health.get("inference_errors", 0))),
+        active_overload=bool(snapshot.pipeline_health.get("active_overload", False)),
+        recovered_since_overflow=bool(snapshot.pipeline_health.get("recovered_since_overflow", False)),
     )
 
 
@@ -605,6 +607,12 @@ class DashboardDataService:
         self._initialize_live_pipeline()
         return self.get_state()
 
+    def acknowledge_degraded_monitoring(self) -> DashboardState:
+        """Acknowledge recovered overflow/error degraded status so dashboard warning clears cleanly."""
+        if self._pipeline is not None and hasattr(self._pipeline, "acknowledge_degraded_state"):
+            self._pipeline.acknowledge_degraded_state()
+        return self.get_state()
+
     def shutdown(self) -> None:
         """Release live capture, background workers, and owned baseline storage cleanly."""
         if self._pipeline is not None:
@@ -681,6 +689,12 @@ class DashboardDataService:
                 if msg not in warnings and str(deg_reason) not in warnings:
                     warnings.append(msg)
             coll_metrics = snapshot.pipeline_health.get("collector_metrics", {})
+            if isinstance(coll_metrics, dict):
+                pkt_drops = int(coll_metrics.get("packets_dropped_queue_full", 0) or 0)
+                if pkt_drops > 0:
+                    warnings.append(
+                        f"COLLECTOR OVERFLOW: Passive packet queue dropped {pkt_drops} packet(s) before flow aggregation."
+                    )
             return DashboardState(
                 mode=DashboardMode.LIVE,
                 snapshot=snapshot,

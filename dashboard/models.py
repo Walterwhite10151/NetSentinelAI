@@ -79,6 +79,8 @@ class OverviewMetrics:
     pending_batches: int = 0
     queue_high_water_mark: int = 0
     processing_errors: int = 0
+    active_overload: bool = False
+    recovered_since_overflow: bool = False
 
 
 @dataclass(frozen=True)

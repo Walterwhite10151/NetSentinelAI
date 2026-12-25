@@ -90,6 +90,9 @@ def main() -> None:
             if st.button("Retry Pipeline Init", use_container_width=True):
                 service.retry_live_initialization()
 
+            if st.button("Acknowledge Degraded Warning", use_container_width=True):
+                service.acknowledge_degraded_monitoring()
+
         if st.button("Refresh Telemetry", use_container_width=True):
             st.rerun()
 

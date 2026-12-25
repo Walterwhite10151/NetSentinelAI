@@ -286,6 +286,11 @@ class NetSentinelPipeline:
         self._inference_errors: int = 0
         self._last_processing_error: str | None = None
         self._last_model_outputs: ModelOutputsSummary | None = None
+        self._acknowledged_dropped_batches: int = 0
+        self._acknowledged_inference_errors: int = 0
+        self._batches_processed_since_overflow: int = 0
+        self._last_overflow_utc: datetime | None = None
+        self._last_recovery_utc: datetime | None = None
 
         self._pending_queue: queue.Queue[list[RawNetworkFlow]] = queue.Queue(
             maxsize=self._max_pending_batches
@@ -586,6 +591,9 @@ class NetSentinelPipeline:
             with self._lock:
                 self._batches_dropped_queue_full += 1
                 self._flows_dropped_queue_full += flow_cnt
+                self._last_overflow_utc = utc_now()
+                self._batches_processed_since_overflow = 0
+                self._last_recovery_utc = None
                 if self._max_pending_batches > self._queue_high_water_mark:
                     self._queue_high_water_mark = self._max_pending_batches
                 drop_batches = self._batches_dropped_queue_full
@@ -599,18 +607,62 @@ class NetSentinelPipeline:
                 )
             return False
 
+    def acknowledge_degraded_state(self) -> bool:
+        """Clear acknowledged overflow/error alerts once active overload and capture errors have cleared.
+
+        Returns True if the degraded warning was acknowledged (or was already clear);
+        returns False when queue saturation or capture errors remain active.
+        Cumulative dropped-batch and dropped-flow counters are preserved for auditability.
+        """
+        with self._lock:
+            pending = self._pending_queue.qsize()
+            unack_drops = max(0, self._batches_dropped_queue_full - self._acknowledged_dropped_batches)
+            active_overload = (pending >= self._max_pending_batches) or (
+                unack_drops > 0 and self._batches_processed_since_overflow == 0
+            )
+            if self._capture_state is CaptureState.ERROR or active_overload:
+                return False
+            self._acknowledged_dropped_batches = self._batches_dropped_queue_full
+            self._acknowledged_inference_errors = self._inference_errors
+            return True
+
     def get_queue_telemetry(self) -> dict[str, Any]:
         """Return thread-safe bounded-queue telemetry and explicit degraded-monitoring status."""
         with self._lock:
             pending = self._pending_queue.qsize()
             hwm = max(self._queue_high_water_mark, pending)
+            unack_drops = max(0, self._batches_dropped_queue_full - self._acknowledged_dropped_batches)
+            unack_errors = max(0, self._inference_errors - self._acknowledged_inference_errors)
+            active_overload = (pending >= self._max_pending_batches) or (
+                unack_drops > 0 and self._batches_processed_since_overflow == 0
+            )
+            recovered_since_overflow = (
+                self._batches_dropped_queue_full > 0
+                and pending == 0
+                and self._batches_processed_since_overflow > 0
+                and self._capture_state is not CaptureState.ERROR
+            )
+            can_acknowledge = (
+                (unack_drops > 0 or unack_errors > 0)
+                and not active_overload
+                and self._capture_state is not CaptureState.ERROR
+            )
             degraded_reasons: list[str] = []
-            if self._batches_dropped_queue_full > 0:
+            if pending >= self._max_pending_batches and unack_drops == 0:
                 degraded_reasons.append(
-                    f"Bounded queue overflow: dropped {self._batches_dropped_queue_full} batch(es) "
+                    f"Bounded queue saturated ({pending}/{self._max_pending_batches} pending batches)."
+                )
+            if unack_drops > 0:
+                recovery_note = (
+                    " (RECOVERED, awaiting acknowledgment)"
+                    if recovered_since_overflow
+                    else ""
+                )
+                degraded_reasons.append(
+                    f"Bounded queue overflow{recovery_note}: dropped {self._batches_dropped_queue_full} batch(es) "
                     f"({self._flows_dropped_queue_full} flow(s)) at capacity {self._max_pending_batches}."
                 )
-            if self._inference_errors > 0:
+            if unack_errors > 0:
                 degraded_reasons.append(
                     f"Pipeline processing error(s) ({self._inference_errors}): "
                     f"{self._last_processing_error or 'see logs'}."
@@ -623,6 +675,7 @@ class NetSentinelPipeline:
                 "batches_submitted": self._batches_submitted,
                 "batches_processed": self._batches_processed,
                 "batches_dropped_queue_full": self._batches_dropped_queue_full,
+                "unacknowledged_dropped_batches": unack_drops,
                 "flows_submitted": self._flows_submitted,
                 "flows_processed": self._flows_processed,
                 "flows_dropped_queue_full": self._flows_dropped_queue_full,
@@ -630,7 +683,14 @@ class NetSentinelPipeline:
                 "max_pending_batches": self._max_pending_batches,
                 "queue_high_water_mark": hwm,
                 "processing_errors": self._inference_errors,
+                "unacknowledged_processing_errors": unack_errors,
                 "last_processing_error": self._last_processing_error,
+                "active_overload": active_overload,
+                "recovered_since_overflow": recovered_since_overflow,
+                "can_acknowledge_degraded": can_acknowledge,
+                "batches_processed_since_overflow": self._batches_processed_since_overflow,
+                "last_overflow_utc": self._last_overflow_utc.isoformat() if self._last_overflow_utc else None,
+                "last_recovery_utc": self._last_recovery_utc.isoformat() if self._last_recovery_utc else None,
                 "degraded_monitoring": bool(degraded_reasons),
                 "degraded_reasons": degraded_reasons,
             }
@@ -751,6 +811,10 @@ class NetSentinelPipeline:
         with self._lock:
             self._batches_processed += 1
             self._flows_processed += len(report.results)
+            if self._batches_dropped_queue_full > 0:
+                self._batches_processed_since_overflow += 1
+                if self._pending_queue.qsize() == 0 and self._last_recovery_utc is None:
+                    self._last_recovery_utc = utc_now()
 
         snapshot = self.get_dashboard_snapshot()
         for consumer in self.dashboard_consumers:
@@ -1030,6 +1094,9 @@ class NetSentinelPipeline:
                 "processing_errors": q_tel["processing_errors"],
                 "last_processing_error": q_tel["last_processing_error"],
                 "inference_errors": q_tel["processing_errors"],
+                "active_overload": q_tel["active_overload"],
+                "recovered_since_overflow": q_tel["recovered_since_overflow"],
+                "can_acknowledge_degraded": q_tel["can_acknowledge_degraded"],
                 "degraded_monitoring": q_tel["degraded_monitoring"],
                 "degraded_reasons": list(q_tel["degraded_reasons"]),
                 "deduplicated_alerts": self.deduplicator.deduplicated_count,

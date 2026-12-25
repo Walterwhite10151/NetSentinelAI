@@ -42,6 +42,12 @@ def render_overview_page(state: DashboardState) -> None:
         elif state.capture_state == "error":
             status_text = "CAPTURE ERROR"
             accent = SOC_COLORS["red"]
+        elif metrics.active_overload:
+            status_text = "OVERLOAD / DEGRADED"
+            accent = SOC_COLORS["red"]
+        elif metrics.degraded_monitoring and metrics.recovered_since_overflow:
+            status_text = "DEGRADED (RECOVERED)"
+            accent = SOC_COLORS["amber"]
         elif metrics.degraded_monitoring:
             status_text = "DEGRADED MONITORING"
             accent = SOC_COLORS["red"]
