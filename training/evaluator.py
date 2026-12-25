@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import Any, Sequence
 
 import numpy as np
@@ -213,6 +214,7 @@ class FullEvaluationReport:
     isolation_forest: IsolationForestMetrics
     decision_engine_summary: dict[str, Any] | None = None
     target_checks: dict[str, Any] = field(default_factory=dict)
+    inference_latency: dict[str, float] | None = None
     comparison_note: str = (
         "Binary, multiclass, and unsupervised anomaly metrics are reported separately "
         "and are NOT collapsed into an arbitrary single composite score."
@@ -226,6 +228,7 @@ class FullEvaluationReport:
             "isolation_forest": self.isolation_forest.to_dict(),
             "decision_engine_summary": self.decision_engine_summary,
             "target_checks": self.target_checks,
+            "inference_latency": self.inference_latency,
             "comparison_note": self.comparison_note,
         }
 
@@ -578,7 +581,16 @@ def evaluate_model_manager(
     y_str = np.asarray([str(lbl) for lbl in y_labels])
     y_bin = (y_str != AttackCategory.NORMAL.value).astype(np.int64)
 
+    t0 = time.perf_counter()
     raw = model_manager.predict_raw(X, check_bounds=False)
+    elapsed_sec = max(time.perf_counter() - t0, 1e-9)
+    n_rows = int(len(y_str))
+    latency_stats = {
+        "n_samples": n_rows,
+        "total_ms": round(elapsed_sec * 1000.0, 4),
+        "ms_per_flow": round((elapsed_sec * 1000.0) / max(n_rows, 1), 6),
+        "flows_per_sec": round(n_rows / elapsed_sec, 2),
+    }
     policy = model_manager.decision_policy
     w_rf_b, w_xgb_b = policy.normalized_binary_weights
     w_rf_m, w_xgb_m = policy.normalized_multiclass_weights
@@ -646,4 +658,5 @@ def evaluate_model_manager(
         isolation_forest=report.isolation_forest,
         decision_engine_summary=report.decision_engine_summary,
         target_checks=target_checks,
+        inference_latency=latency_stats,
     )

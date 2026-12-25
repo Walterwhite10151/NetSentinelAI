@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 from pathlib import Path
@@ -42,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-max-fpr", type=float, default=0.02)
     parser.add_argument("--max-train-rows", type=int, default=None)
     parser.add_argument("--max-eval-rows", type=int, default=None)
+    parser.add_argument("--require-l3-parity", action="store_true", help="Require canonical l3_ip_total prepared splits.")
     return parser
 
 
@@ -49,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.config:
         cfg = TrainingPipelineConfig.load_json(args.config)
+        if args.require_l3_parity:
+            cfg = replace(cfg, require_l3_byte_parity=True)
     else:
         cfg = TrainingPipelineConfig(
             model_training=ModelTrainingConfig(
@@ -74,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
                 bundle_version=args.bundle_version,
                 allow_overwrite=args.allow_overwrite,
             ),
+            require_l3_byte_parity=bool(args.require_l3_parity),
         )
 
     pipeline = TrainingPipeline(config=cfg)

@@ -24,7 +24,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -177,6 +177,91 @@ def _row_keys_for_matrix(X: np.ndarray) -> list[bytes]:
     # Normalize -0.0 to +0.0 so numerically identical vectors share one signature.
     arr = np.where(arr == 0.0, 0.0, arr)
     return [row.tobytes() for row in arr]
+
+
+def _norm_proto_label(raw: Any) -> str:
+    txt = str(raw or "").strip().upper()
+    if txt in {"6", "TCP"}:
+        return "TCP"
+    if txt in {"17", "UDP"}:
+        return "UDP"
+    if txt in {"1", "58", "ICMP", "ICMPV6"}:
+        return "ICMP"
+    return "OTHER"
+
+
+def match_pcap_flows_with_csv_labels(
+    flows: Sequence[RawNetworkFlow],
+    csv_path: str | Path,
+    *,
+    dataset_profile: str = "cic_ids2017_traffic_labelling",
+    max_time_delta_sec: float = 120.0,
+    unmatched_label: str = UNKNOWN_LABEL,
+) -> tuple[list[str], dict[str, Any]]:
+    """Attach ground-truth labels from a TrafficLabelling/CIC CSV onto PCAP L3 flows by 5-tuple & time."""
+    ing_cfg = IngestionConfig(chunk_size=50_000, drop_duplicates=False, preserve_original_label=True)
+    ingester = CSVIngestionEngine(dataset_profile=dataset_profile, config=ing_cfg)
+    df_csv, _, _ = ingester.ingest(csv_path)
+
+    directed_idx: dict[tuple[str, int, str, int, str], list[tuple[float | None, str]]] = defaultdict(list)
+    if not df_csv.empty and {"src_ip", "dst_ip", "src_port", "dst_port"}.issubset(df_csv.columns):
+        ts_sec = (
+            timestamps_to_epoch_seconds(df_csv["timestamp_utc"])
+            if "timestamp_utc" in df_csv.columns
+            else np.full(len(df_csv), np.nan, dtype=np.float64)
+        )
+        raw_labels = (
+            df_csv["original_label"].tolist()
+            if "original_label" in df_csv.columns
+            else df_csv["label"].tolist()
+        )
+        for idx_row, row in df_csv.iterrows():
+            src_ip = str(row.get("src_ip", "")).strip()
+            dst_ip = str(row.get("dst_ip", "")).strip()
+            if not src_ip or not dst_ip:
+                continue
+            try:
+                sp = int(float(row.get("src_port", 0)))
+                dp = int(float(row.get("dst_port", 0)))
+            except (TypeError, ValueError):
+                continue
+            proto = _norm_proto_label(row.get("protocol", "OTHER"))
+            t_val = float(ts_sec[idx_row]) if np.isfinite(ts_sec[idx_row]) else None
+            lbl = str(raw_labels[idx_row]).strip()
+            directed_idx[(src_ip, sp, dst_ip, dp, proto)].append((t_val, lbl))
+
+    matched_labels: list[str] = []
+    matched = 0
+    unmatched = 0
+    for flow in flows:
+        key_fwd = (flow.src_ip, int(flow.src_port), flow.dst_ip, int(flow.dst_port), flow.protocol)
+        key_rev = (flow.dst_ip, int(flow.dst_port), flow.src_ip, int(flow.src_port), flow.protocol)
+        candidates = directed_idx.get(key_fwd) or directed_idx.get(key_rev) or []
+        chosen: str | None = None
+        if candidates:
+            flow_ts = flow.timestamp_utc.timestamp()
+            timed = [(abs(flow_ts - t_val), lbl) for t_val, lbl in candidates if t_val is not None]
+            if timed:
+                best_dt, best_lbl = min(timed, key=lambda x: x[0])
+                if best_dt <= max_time_delta_sec:
+                    chosen = best_lbl
+            else:
+                chosen = candidates[0][1]
+        if chosen is not None:
+            matched += 1
+            matched_labels.append(chosen)
+        else:
+            unmatched += 1
+            matched_labels.append(unmatched_label)
+
+    return matched_labels, {
+        "csv_file": Path(csv_path).name,
+        "total_flows": len(flows),
+        "matched_flows": matched,
+        "unmatched_flows": unmatched,
+        "unmatched_policy_label": unmatched_label,
+        "raw_label_counts": dict(Counter(matched_labels)),
+    }
 
 
 def _deduplicate_canonical_rows(
@@ -617,6 +702,8 @@ class ReproducibleDatasetPreparer:
         *,
         labels: Sequence[str] | None = None,
         source_name: str = "pcap_flows",
+        source_files: Sequence[str] | None = None,
+        extra_ingestion_metadata: dict[str, Any] | None = None,
         is_synthetic_fixture: bool = False,
     ) -> PreparationArtifacts:
         """Prepare deterministic L3-ip-total splits directly from RawNetworkFlow records.
@@ -635,12 +722,16 @@ class ReproducibleDatasetPreparer:
             raise ValueError(
                 f"Length mismatch: got {len(labels)} labels for {len(flows)} flows."
             )
+        if source_files is not None and len(source_files) != len(flows):
+            raise ValueError(
+                f"Length mismatch: got {len(source_files)} source_files for {len(flows)} flows."
+            )
 
         spec = resolve_dataset_spec("pcap_replay")
         raw_labels = list(labels) if labels is not None else ["NORMAL"] * len(flows)
 
         normalizer = LabelNormalizer(
-            dataset_profile="canonical",
+            dataset_profile=spec.name,
             unknown_label_policy="mark_unknown",
         )
         norm_labels, _, lbl_report = normalizer.normalize_sequence(raw_labels)
@@ -674,8 +765,16 @@ class ReproducibleDatasetPreparer:
             dtype=np.float64,
         )
         protos_arr = np.asarray([str(meta.protocol) for meta in flow_metas], dtype=object)
-        src_file_arr = np.full(len(valid_flows), str(source_name), dtype=object)
-        ing_report_dict = {
+        if source_files is not None:
+            src_file_arr = np.asarray(
+                [str(sf) for sf, keep in zip(source_files, valid_lbl_mask) if keep],
+                dtype=object,
+            )
+            unique_sources = sorted({str(sf) for sf in src_file_arr.tolist()})
+        else:
+            src_file_arr = np.full(len(valid_flows), str(source_name), dtype=object)
+            unique_sources = [str(source_name)]
+        ing_report_dict: dict[str, Any] = {
             "source_type": "raw_flows",
             "source_name": str(source_name),
             "dataset_profile": spec.name,
@@ -684,6 +783,8 @@ class ReproducibleDatasetPreparer:
             "rejected_rows": 0,
             "warnings": [],
         }
+        if extra_ingestion_metadata:
+            ing_report_dict.update(extra_ingestion_metadata)
 
         return self._finalize_prepared_arrays(
             out_dir=out_dir,
@@ -695,7 +796,7 @@ class ReproducibleDatasetPreparer:
             src_file_arr=src_file_arr,
             ts_sec_arr=ts_sec_arr,
             protos_arr=protos_arr,
-            source_files_meta=[{"filename": str(source_name), "encoding": "binary_flow_records"}],
+            source_files_meta=[{"filename": name, "encoding": "binary_flow_records"} for name in unique_sources],
             ing_report_dict=ing_report_dict,
             lbl_report_dict=lbl_report.to_dict(),
             feat_report=feat_report,
@@ -713,6 +814,10 @@ class ReproducibleDatasetPreparer:
         output_dir: str | Path,
         *,
         flow_labels: Sequence[str] | str | None = None,
+        labels_csv_path: str | Path | None = None,
+        labels_csv_profile: str = "cic_ids2017_traffic_labelling",
+        max_time_delta_sec: float = 120.0,
+        unmatched_label: str = UNKNOWN_LABEL,
         idle_timeout_sec: float = 60.0,
         max_packets: int | None = None,
         is_synthetic_fixture: bool = False,
@@ -724,8 +829,18 @@ class ReproducibleDatasetPreparer:
             idle_timeout_sec=idle_timeout_sec,
             max_packets=max_packets,
         )
+        extra_meta: dict[str, Any] = {}
         resolved_labels: list[str] | None
-        if flow_labels is None:
+        if labels_csv_path is not None:
+            resolved_labels, match_stats = match_pcap_flows_with_csv_labels(
+                flows=flows,
+                csv_path=labels_csv_path,
+                dataset_profile=labels_csv_profile,
+                max_time_delta_sec=max_time_delta_sec,
+                unmatched_label=unmatched_label,
+            )
+            extra_meta["pcap_label_matching"] = match_stats
+        elif flow_labels is None:
             resolved_labels = None
         elif isinstance(flow_labels, str):
             resolved_labels = [flow_labels] * len(flows)
@@ -736,6 +851,92 @@ class ReproducibleDatasetPreparer:
             output_dir=output_dir,
             labels=resolved_labels,
             source_name=pcap_file.name,
+            extra_ingestion_metadata=extra_meta or None,
+            is_synthetic_fixture=is_synthetic_fixture,
+        )
+
+    def prepare_from_labeled_pcaps(
+        self,
+        pcap_sources: Sequence[Mapping[str, Any] | tuple[str | Path, str | Path | Sequence[str]]],
+        output_dir: str | Path,
+        *,
+        labels_csv_profile: str = "cic_ids2017_traffic_labelling",
+        max_time_delta_sec: float = 120.0,
+        unmatched_label: str = UNKNOWN_LABEL,
+        idle_timeout_sec: float = 60.0,
+        max_packets_per_file: int | None = None,
+        is_synthetic_fixture: bool = False,
+    ) -> PreparationArtifacts:
+        """Prepare combined multi-file L3 splits from daily PCAPs paired with labels or TrafficLabelling CSVs."""
+        all_flows: list[RawNetworkFlow] = []
+        all_labels: list[str] = []
+        all_sources: list[str] = []
+        per_file_stats: list[dict[str, Any]] = []
+
+        for entry in pcap_sources:
+            if isinstance(entry, Mapping):
+                p_path = Path(entry["pcap_path"])
+                day_label = entry.get("day_label")
+                labels_csv = entry.get("labels_csv")
+                flow_labels = entry.get("flow_labels")
+            else:
+                p_path = Path(entry[0])
+                second = entry[1]
+                if isinstance(second, (str, Path)) and Path(second).is_file():
+                    labels_csv = Path(second)
+                    day_label = None
+                    flow_labels = None
+                elif isinstance(second, str):
+                    day_label = second
+                    labels_csv = None
+                    flow_labels = None
+                else:
+                    flow_labels = list(second)
+                    day_label = None
+                    labels_csv = None
+
+            flows = extract_raw_flows_from_pcap(
+                p_path,
+                idle_timeout_sec=idle_timeout_sec,
+                max_packets=max_packets_per_file,
+            )
+            file_stat: dict[str, Any] = {"pcap_file": p_path.name, "flows_extracted": len(flows)}
+            if labels_csv is not None:
+                labels, match_stats = match_pcap_flows_with_csv_labels(
+                    flows=flows,
+                    csv_path=labels_csv,
+                    dataset_profile=labels_csv_profile,
+                    max_time_delta_sec=max_time_delta_sec,
+                    unmatched_label=unmatched_label,
+                )
+                file_stat["labeling_mode"] = "csv_5tuple_match"
+                file_stat["match_stats"] = match_stats
+            elif flow_labels is not None:
+                if len(flow_labels) != len(flows):
+                    raise ValueError(
+                        f"Length mismatch for {p_path.name}: {len(flow_labels)} labels vs {len(flows)} flows."
+                    )
+                labels = [str(x) for x in flow_labels]
+                file_stat["labeling_mode"] = "explicit_sequence"
+            elif day_label is not None:
+                labels = [str(day_label)] * len(flows)
+                file_stat["labeling_mode"] = f"constant_day_label:{day_label}"
+            else:
+                labels = [UNKNOWN_LABEL] * len(flows)
+                file_stat["labeling_mode"] = "unlabeled_unknown"
+
+            all_flows.extend(flows)
+            all_labels.extend(labels)
+            all_sources.extend([p_path.name] * len(flows))
+            per_file_stats.append(file_stat)
+
+        return self.prepare_from_flows(
+            flows=all_flows,
+            output_dir=output_dir,
+            labels=all_labels,
+            source_name="multi_pcap_bundle",
+            source_files=all_sources,
+            extra_ingestion_metadata={"multi_pcap_sources": per_file_stats},
             is_synthetic_fixture=is_synthetic_fixture,
         )
 
@@ -774,7 +975,7 @@ class ReproducibleDatasetPreparer:
         stateless_cleaner = FlowPreprocessor(config=stateless_cfg, feature_config=fe_cfg)
         stateless_cleaner.fit(X_all)
         X_clean_all, clean_kept_mask, clean_report = stateless_cleaner.transform_matrix(X_all)
-        invalid_feature_rows_removed = int(np.sum(~clean_kept_mask))
+        invalid_feature_rows_removed = int(len(X_all) - len(X_clean_all))
 
         norm_clean = norm_arr[clean_kept_mask]
         orig_clean = orig_lbl_arr[clean_kept_mask]
