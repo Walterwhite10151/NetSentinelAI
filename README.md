@@ -59,14 +59,22 @@ pip install -r requirements.txt
 pytest
 ```
 
-### 3. Run the Synthetic Integration Demos
+### 3. Launch the SOC Dashboard (Streamlit)
+
+```bash
+streamlit run dashboard/app.py
+```
+
+The dashboard starts in **DEMO MODE** (using deterministic M1 fixtures from `detection/dashboard_fixtures.py`) and supports switching explicitly to **LIVE MODE** (`NetSentinelPipeline`). If no live pipeline or model bundle is available, LIVE MODE displays an explicit status/error message rather than silently substituting demo data.
+
+### 4. Run the Synthetic Integration Demos
 
 ```bash
 python scripts/demo_synthetic_pipeline.py
 python scripts/demo_preprocessing_pipeline.py
 ```
 
-### 4. End-to-End Integration Pattern (Live / Batch)
+### 5. End-to-End Integration Pattern (Live / Batch)
 
 ```python
 from agent import CollectorConfig, NetworkCollector

@@ -1,0 +1,101 @@
+"""Main Streamlit application entrypoint for NetSentinel AI 2.0 Dashboard."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import streamlit as st
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from dashboard.components import render_mode_banner
+from dashboard.models import DashboardMode
+from dashboard.pages.device_behaviour import render_device_behaviour_page
+from dashboard.pages.incident_history import render_incident_history_page
+from dashboard.pages.live_monitor import render_live_monitor_page
+from dashboard.pages.model_insights import render_model_insights_page
+from dashboard.pages.overview import render_overview_page
+from dashboard.pages.threat_detection import render_threat_detection_page
+from dashboard.service import DashboardDataService
+from dashboard.theme import inject_soc_theme
+
+PAGES = (
+    "Overview",
+    "Live Network Monitor",
+    "Device Behaviour",
+    "Threat Detection",
+    "Incident History",
+    "Model Insights",
+)
+
+
+def _get_service() -> DashboardDataService:
+    if "dashboard_service" not in st.session_state:
+        st.session_state["dashboard_service"] = DashboardDataService(mode=DashboardMode.DEMO)
+    return st.session_state["dashboard_service"]
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="NetSentinel AI 2.0 — SOC Dashboard",
+        page_icon="🛡️",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    inject_soc_theme()
+
+    service = _get_service()
+
+    with st.sidebar:
+        st.title("NetSentinel AI 2.0")
+        st.caption("Passive Network Intrusion Detection SOC")
+        st.divider()
+
+        mode_choice = st.radio(
+            "Data Mode",
+            options=[DashboardMode.DEMO.value, DashboardMode.LIVE.value],
+            index=0 if service.mode is DashboardMode.DEMO else 1,
+            help="DEMO uses deterministic M1 fixtures. LIVE connects to NetSentinelPipeline.",
+        )
+        selected_mode = DashboardMode(mode_choice)
+        if selected_mode is not service.mode:
+            service.set_mode(selected_mode)
+
+        if selected_mode is DashboardMode.LIVE:
+            if st.button("Retry Pipeline Init", use_container_width=True):
+                service.retry_live_initialization()
+
+        if st.button("Refresh Telemetry", use_container_width=True):
+            st.rerun()
+
+        st.divider()
+        selected_page = st.radio("Navigation", options=PAGES, key="nav_page")
+
+        st.divider()
+        st.caption("Passive Advisory Mode: No automatic firewall or network blocking.")
+
+    state = service.get_state()
+    render_mode_banner(state)
+
+    for warn in state.warnings:
+        st.warning(warn)
+
+    if selected_page == "Overview":
+        render_overview_page(state)
+    elif selected_page == "Live Network Monitor":
+        render_live_monitor_page(state)
+    elif selected_page == "Device Behaviour":
+        render_device_behaviour_page(state)
+    elif selected_page == "Threat Detection":
+        render_threat_detection_page(state)
+    elif selected_page == "Incident History":
+        render_incident_history_page(state)
+    elif selected_page == "Model Insights":
+        render_model_insights_page(state, bundle_metadata=service.get_model_metadata())
+
+
+if __name__ == "__main__":
+    main()

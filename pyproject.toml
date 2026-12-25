@@ -35,4 +35,4 @@ pythonpath = ["."]
 addopts = "-v --tb=short"
 
 [tool.setuptools.packages.find]
-include = ["detection*", "agent*", "data_pipeline*", "training*"]
+include = ["detection*", "agent*", "data_pipeline*", "training*", "dashboard*"]

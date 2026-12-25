@@ -1,0 +1,84 @@
+"""Typed view models and AIRR compatibility structures for the NetSentinel dashboard."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Literal
+
+from detection.contracts import DashboardSnapshot, utc_now
+
+
+class DashboardMode(str, Enum):
+    """Explicit operating mode for the dashboard."""
+
+    DEMO = "DEMO"
+    LIVE = "LIVE"
+
+
+@dataclass(frozen=True)
+class DeviceIdentityClassification:
+    """Explicit verification classification for a device or host scope."""
+
+    tier: Literal["VERIFIED", "MAC_DERIVED", "UNVERIFIED"]
+    label: str
+    is_verified_device: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class AIRRCompatibilityRecord:
+    """Read-only AIRR attachment structure for future response-policy integration.
+
+    No response execution is implemented in M2; all fields reflect passive advisory state.
+    """
+
+    incident_id: str
+    recommended_response: str
+    approval_status: Literal["NOT_APPLICABLE_PASSIVE_ONLY", "PENDING_APPROVAL", "APPROVED", "REJECTED"] = (
+        "NOT_APPLICABLE_PASSIVE_ONLY"
+    )
+    action_execution_status: Literal["PASSIVE_ONLY_DISABLED", "NOT_EXECUTED", "EXECUTED", "FAILED"] = (
+        "PASSIVE_ONLY_DISABLED"
+    )
+    action_history: list[dict[str, str]] = field(default_factory=list)
+    recovery_verification: Literal["NOT_APPLICABLE", "PENDING", "VERIFIED"] = "NOT_APPLICABLE"
+    notes: str = (
+        "AIRR (Adaptive Incident Response & Recovery) is scheduled for a future milestone. "
+        "NetSentinel AI 2.0 operates in strictly passive advisory mode."
+    )
+
+
+@dataclass(frozen=True)
+class OverviewMetrics:
+    """Aggregated summary metrics derived from a DashboardSnapshot."""
+
+    active_devices: int
+    verified_devices: int
+    unverified_scopes: int
+    total_flows_processed: int
+    confirmed_malicious_count: int
+    analyst_review_count: int
+    suspicious_anomaly_count: int
+    critical_alerts: int
+    high_alerts: int
+    medium_alerts: int
+    low_or_info_alerts: int
+    total_incidents: int
+    open_incidents: int
+    ml_available: bool
+    bundle_version: str
+    is_demo_data: bool
+
+
+@dataclass(frozen=True)
+class DashboardState:
+    """Immutable state snapshot handed to Streamlit pages."""
+
+    mode: DashboardMode
+    snapshot: DashboardSnapshot | None
+    is_live_ready: bool
+    live_error: str | None = None
+    last_refreshed_utc: datetime = field(default_factory=utc_now)
+    warnings: list[str] = field(default_factory=list)
