@@ -56,10 +56,29 @@ def render_model_insights_page(
         render_metric_card("Schema Hash", ev.schema_hash[:12] + "…", ev.schema_hash, accent=SOC_COLORS["slate"])
 
     if not snapshot.ml_available:
+        err_note = ev.training_provenance.get("error") if isinstance(ev.training_provenance, dict) else None
         st.warning(
             "ML models are currently unavailable. Detection is running in **local-baseline-only mode**. "
             "No fabricated model accuracy, F1, precision, recall, or inference scores are displayed."
+            + (f"\n\nReason: `{err_note}`" if err_note else "")
         )
+
+    pol = ev.decision_policy or (bundle_metadata.decision_policy if bundle_metadata else {})
+    st.markdown("#### Selected Threshold & Bundle Profile")
+    if pol:
+        t1, t2, t3, t4 = st.columns(4)
+        with t1:
+            render_metric_card("Policy Version", str(pol.get("policy_version", "unknown")), "Validation-governed policy")
+        with t2:
+            render_metric_card("Attack Threshold", f"{float(pol.get('attack_threshold', 0.0)):.2f}", f"Multiclass: {float(pol.get('multiclass_attack_threshold', 0.0)):.2f}")
+        with t3:
+            render_metric_card("Review Threshold", f"{float(pol.get('review_threshold', 0.0)):.2f}", f"Cat conf >= {float(pol.get('category_min_confidence', 0.0)):.2f}")
+        with t4:
+            render_metric_card("OOD / IF Thresholds", f"{float(pol.get('ood_distance_threshold', 0.0)):.2f}", f"IF >= {float(pol.get('anomaly_score_threshold', 0.0)):.3f}")
+        if bundle_metadata and bundle_metadata.bundle_dir:
+            st.caption(f"Bundle Path: `{bundle_metadata.bundle_dir}` · Byte Semantics: `{bundle_metadata.byte_semantics}`")
+    else:
+        st.caption("No decision policy threshold metadata loaded (local-baseline-only mode).")
 
     col_left, col_right = st.columns(2)
     with col_left:

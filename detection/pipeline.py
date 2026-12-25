@@ -13,6 +13,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from detection.alert_store import SQLiteIncidentStore
 from detection.contracts import (
     BaselineAssessment,
     BatchDetectionReport,
@@ -80,12 +81,13 @@ class PipelineBatchOutput:
 
 
 class AlertDeduplicator:
-    """Bounded time-window deduplicator preventing alert floods on repeated flows."""
+    """Bounded time-window deduplicator with optional corruption-tolerant SQLite persistence."""
 
     def __init__(
         self,
         dedup_window_seconds: float = 120.0,
         max_incidents: int = 1000,
+        incident_db_path: str | Path | None = None,
     ) -> None:
         if dedup_window_seconds < 0.0:
             raise ValueError("dedup_window_seconds must be >= 0.0.")
@@ -97,6 +99,13 @@ class AlertDeduplicator:
         self._incidents: OrderedDict[str, IncidentHistoryRecord] = OrderedDict()
         self._seq: int = 0
         self._deduplicated_count: int = 0
+        self._store: SQLiteIncidentStore | None = (
+            SQLiteIncidentStore(db_path=incident_db_path) if incident_db_path is not None else None
+        )
+        if self._store is not None:
+            for rec in self._store.load_recent(limit=self.max_incidents):
+                self._incidents[rec.incident_key] = rec
+            self._seq = max(len(self._incidents), self._store.max_seq())
 
     @staticmethod
     def make_incident_key(result: DetectionResult) -> str:
@@ -136,10 +145,15 @@ class AlertDeduplicator:
                     self._incidents[alert.incident_key] = updated
                     self._incidents.move_to_end(alert.incident_key)
                     self._deduplicated_count += 1
+                    self._seq += 1
+                    seq_snap = self._seq
+                    if self._store is not None:
+                        self._store.upsert_incident(updated, seq=seq_snap, max_incidents=self.max_incidents)
                     return False, updated
 
             self._seq += 1
-            inc_id = f"inc-{hashlib.sha1(f'{alert.incident_key}:{self._seq}'.encode('utf-8')).hexdigest()[:10]}"
+            seq_snap = self._seq
+            inc_id = f"inc-{hashlib.sha1(f'{alert.incident_key}:{seq_snap}'.encode('utf-8')).hexdigest()[:10]}"
             record = IncidentHistoryRecord(
                 incident_id=inc_id,
                 incident_key=alert.incident_key,
@@ -152,6 +166,9 @@ class AlertDeduplicator:
             while len(self._incidents) >= self.max_incidents:
                 self._incidents.popitem(last=False)
             self._incidents[alert.incident_key] = record
+            self._incidents.move_to_end(alert.incident_key)
+            if self._store is not None:
+                self._store.upsert_incident(record, seq=seq_snap, max_incidents=self.max_incidents)
             return True, record
 
     def list_incidents(self, limit: int = 100) -> list[IncidentHistoryRecord]:
@@ -165,6 +182,15 @@ class AlertDeduplicator:
         with self._lock:
             return self._deduplicated_count
 
+    def get_persistence_status(self) -> dict[str, Any]:
+        if self._store is None:
+            return {"enabled": False, "persistence_errors": 0, "persistence_degraded": False}
+        return self._store.get_status()
+
+    def close(self) -> None:
+        if self._store is not None:
+            self._store.close()
+
 
 class NetSentinelPipeline:
     """Connects capture, preprocessing, device baselines, ML/OOD, alerts, and dashboard outputs."""
@@ -177,6 +203,7 @@ class NetSentinelPipeline:
         model_manager: ModelManager | None = None,
         *,
         model_bundle_dir: str | Path | None = None,
+        model_search_roots: Sequence[str | Path] | None = None,
         auto_discover_models: bool = False,
         verify_checksums: bool = True,
         strict_feature_parity: bool = False,
@@ -184,6 +211,7 @@ class NetSentinelPipeline:
         dashboard_consumers: Sequence[DashboardConsumerProtocol] | None = None,
         dedup_window_seconds: float = 120.0,
         max_incidents: int = 1000,
+        incident_db_path: str | Path | None = None,
         max_activity_events: int = 500,
         max_pending_batches: int = 32,
         explain_mode: str = "flagged_only",
@@ -195,6 +223,7 @@ class NetSentinelPipeline:
         self.deduplicator = AlertDeduplicator(
             dedup_window_seconds=dedup_window_seconds,
             max_incidents=max_incidents,
+            incident_db_path=incident_db_path,
         )
 
         self._model_load_error: str | None = None
@@ -223,7 +252,9 @@ class NetSentinelPipeline:
                 self.model_manager = None
         elif auto_discover_models:
             try:
+                roots = tuple(model_search_roots) if model_search_roots is not None else ("models/v2", "models")
                 self.model_manager = ModelManager.load_preferred_bundle(
+                    search_roots=roots,
                     verify_checksums=verify_checksums,
                     expected_byte_semantics=expected_bs,
                     strict_feature_parity=self.strict_feature_parity,
@@ -519,12 +550,14 @@ class NetSentinelPipeline:
                 else:
                     self._capture_state = CaptureState.STOPPED
 
-    def shutdown(self, timeout: float = 3.0, close_baseline: bool = False) -> None:
-        """Gracefully stop capture, drain worker queues, and optionally close baseline SQLite DB."""
+    def shutdown(self, timeout: float = 3.0, close_baseline: bool = False, close_incidents: bool = True) -> None:
+        """Gracefully stop capture, drain worker queues, and close persistent SQLite stores cleanly."""
         self.stop_capture(timeout=timeout)
         self.stop(timeout=timeout)
         if close_baseline and self.baseline_tracker is not None:
             self.baseline_tracker.close()
+        if close_incidents:
+            self.deduplicator.close()
 
     def _capture_loop(self, poll_batch_size: int, poll_timeout_sec: float) -> None:
         collector = self.collector
@@ -671,6 +704,11 @@ class NetSentinelPipeline:
                 degraded_reasons.append(
                     f"Live capture error: {self._capture_error or 'capture failed'}."
                 )
+            pers_status = self.deduplicator.get_persistence_status()
+            if pers_status.get("persistence_degraded"):
+                degraded_reasons.append(
+                    f"Incident SQLite persistence error: {pers_status.get('last_persistence_error') or 'write/read failure'}."
+                )
             return {
                 "batches_submitted": self._batches_submitted,
                 "batches_processed": self._batches_processed,
@@ -693,6 +731,7 @@ class NetSentinelPipeline:
                 "last_recovery_utc": self._last_recovery_utc.isoformat() if self._last_recovery_utc else None,
                 "degraded_monitoring": bool(degraded_reasons),
                 "degraded_reasons": degraded_reasons,
+                "incident_persistence": pers_status,
             }
 
     def collect_and_analyze_once(
@@ -1100,6 +1139,7 @@ class NetSentinelPipeline:
                 "degraded_monitoring": q_tel["degraded_monitoring"],
                 "degraded_reasons": list(q_tel["degraded_reasons"]),
                 "deduplicated_alerts": self.deduplicator.deduplicated_count,
+                "incident_persistence": self.deduplicator.get_persistence_status(),
                 "model_load_error": self._model_load_error,
                 "capture_state": self._capture_state.value,
                 "capture_error": self._capture_error,
@@ -1151,6 +1191,7 @@ class NetSentinelPipeline:
                 training_provenance=bm.training_provenance,
                 known_limitations=bm.known_limitations,
                 validation_metrics=bm.validation_metrics,
+                decision_policy=bm.decision_policy,
                 model_outputs=last_outputs,
             )
         else:

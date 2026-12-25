@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import logging
 import threading
 from collections import deque
@@ -16,6 +17,7 @@ from dashboard.models import (
     DashboardMode,
     DashboardState,
     DeviceIdentityClassification,
+    ModelProfileOption,
     OverviewMetrics,
 )
 from detection.contracts import (
@@ -32,6 +34,7 @@ from detection.contracts import (
 )
 from detection.dashboard_fixtures import build_sample_dashboard_snapshot
 from detection.local_baseline import LocalBaselineTracker
+from detection.model_manager import ModelManager
 from detection.pipeline import CaptureState, NetSentinelPipeline
 from detection.schema import Severity, Verdict
 
@@ -411,6 +414,9 @@ class DashboardDataService:
         collector_factory: Callable[[str | None], CollectorProtocol] | None = None,
         platform_adapter: PlatformAdapter | None = None,
         baseline_db_path: str | Path | None = None,
+        incident_db_path: str | Path | None = None,
+        models_root: str | Path | None = None,
+        model_profile: str | None = None,
         interface: str | None = None,
         auto_start_capture: bool = True,
         activity_limit: int = 250,
@@ -421,8 +427,28 @@ class DashboardDataService:
         self._pipeline_factory = pipeline_factory
         self._collector_factory = collector_factory
         self._platform_adapter = platform_adapter or PlatformAdapter()
-        self._baseline_db_path = Path(baseline_db_path) if baseline_db_path is not None else (Path("data") / "netsentinel_live_baseline.db")
-        self._selected_interface = interface
+        env_base_db = os.environ.get("NETSENTINEL_BASELINE_DB")
+        env_inc_db = os.environ.get("NETSENTINEL_INCIDENT_DB")
+        env_models_root = os.environ.get("NETSENTINEL_MODELS_ROOT")
+        env_profile = os.environ.get("NETSENTINEL_MODEL_PROFILE")
+        env_iface = os.environ.get("NETSENTINEL_INTERFACE")
+
+        self._baseline_db_path = (
+            Path(baseline_db_path)
+            if baseline_db_path is not None
+            else (Path(env_base_db) if env_base_db else (Path("data") / "netsentinel_live_baseline.db"))
+        )
+        self._incident_db_path = (
+            Path(incident_db_path)
+            if incident_db_path is not None
+            else (Path(env_inc_db) if env_inc_db else (Path("data") / "netsentinel_live_incidents.db"))
+        )
+        raw_root = str(models_root) if models_root is not None else (env_models_root or "")
+        self._models_root: str | None = raw_root.strip() or None
+        raw_prof = model_profile if model_profile is not None else env_profile
+        self._selected_model_profile: str | None = raw_prof.strip() if raw_prof and raw_prof.strip() else None
+        raw_iface = interface if interface is not None else env_iface
+        self._selected_interface = raw_iface.strip() if raw_iface and raw_iface.strip() else None
         self._auto_start_capture = bool(auto_start_capture)
         self._activity_limit = max(1, min(int(activity_limit), 1000))
         self._incident_limit = max(1, min(int(incident_limit), 1000))
@@ -451,6 +477,82 @@ class DashboardDataService:
     @property
     def selected_interface(self) -> str | None:
         return self._selected_interface
+
+    @property
+    def selected_model_profile(self) -> str | None:
+        return self._selected_model_profile
+
+    @property
+    def selected_models_root(self) -> str | None:
+        return self._models_root
+
+    def _search_roots(self) -> tuple[str, ...]:
+        if self._models_root:
+            return (self._models_root, "models/v2", "models")
+        return ("models/v2", "models")
+
+    def list_available_model_profiles(self) -> list[ModelProfileOption]:
+        """List explicit operator-selectable model profiles without auto-switching by scenario."""
+        options: list[ModelProfileOption] = [
+            ModelProfileOption(
+                profile_id="auto",
+                label="Auto-discover (Default priority: candidate_003)",
+                mode_kind="auto",
+                bundle_version="auto",
+                schema_compatible=True,
+            ),
+            ModelProfileOption(
+                profile_id="baseline-only",
+                label="Baseline-only (Passive drift monitoring, ML disabled)",
+                mode_kind="baseline_only",
+                bundle_version="unavailable-baseline-only",
+                schema_compatible=True,
+            ),
+        ]
+        seen_dirs: set[Path] = set()
+        for root in self._search_roots():
+            rpath = Path(root)
+            if not rpath.exists():
+                continue
+            candidates: list[Path] = []
+            if (rpath / "manifest.json").is_file():
+                candidates.append(rpath)
+            if rpath.is_dir():
+                candidates.extend(sorted([p for p in rpath.iterdir() if p.is_dir() and (p / "manifest.json").is_file()], key=lambda p: p.name))
+            for cand in candidates:
+                res = cand.resolve()
+                if res in seen_dirs:
+                    continue
+                seen_dirs.add(res)
+                info = ModelManager.inspect_bundle_manifest(cand)
+                status_tag = "OK" if info.get("compatible") else "INCOMPATIBLE"
+                options.append(
+                    ModelProfileOption(
+                        profile_id=str(info["profile_id"]),
+                        label=f"{info['profile_id']} ({info['bundle_version']} — {status_tag})",
+                        mode_kind="bundle",
+                        bundle_dir=str(cand),
+                        bundle_version=str(info.get("bundle_version", "unknown")),
+                        schema_compatible=bool(info.get("compatible", False)),
+                        policy_version=info.get("policy_version"),
+                        error=info.get("error"),
+                    )
+                )
+        return options
+
+    def set_models_root(self, models_root: str | None) -> None:
+        cleaned = models_root.strip() if models_root and models_root.strip() else None
+        self._models_root = cleaned
+
+    def set_model_profile(self, profile: str | None, *, reload_pipeline: bool = True) -> DashboardState:
+        """Select explicit model profile ('auto', 'baseline-only', folder name, or bundle path)."""
+        cleaned = profile.strip() if profile and profile.strip() else None
+        new_prof = None if cleaned in (None, "auto", "Auto-discover (Default priority: candidate_003)") else cleaned
+        changed = new_prof != self._selected_model_profile
+        self._selected_model_profile = new_prof
+        if reload_pipeline and changed and self._mode is DashboardMode.LIVE:
+            return self.retry_live_initialization()
+        return self.get_state()
 
     @property
     def pipeline(self) -> NetSentinelPipeline | None:
@@ -541,10 +643,29 @@ class DashboardDataService:
                 baseline = LocalBaselineTracker(db_path=self._baseline_db_path)
                 self._owned_baseline = baseline
                 collector = self._create_collector(self._selected_interface)
+                search_roots = self._search_roots()
+                bundle_dir: str | Path | None = None
+                auto_disc = True
+                if self._selected_model_profile in ("baseline-only", "none"):
+                    auto_disc = False
+                elif self._selected_model_profile is not None:
+                    auto_disc = False
+                    prof_path = Path(self._selected_model_profile)
+                    if prof_path.exists():
+                        bundle_dir = prof_path
+                    else:
+                        matched = next(
+                            (opt.bundle_dir for opt in self.list_available_model_profiles() if opt.profile_id == self._selected_model_profile and opt.bundle_dir),
+                            None,
+                        )
+                        bundle_dir = matched if matched is not None else prof_path
                 pipe = NetSentinelPipeline(
                     collector=collector,
                     baseline_tracker=baseline,
-                    auto_discover_models=True,
+                    model_bundle_dir=bundle_dir,
+                    model_search_roots=search_roots,
+                    auto_discover_models=auto_disc,
+                    incident_db_path=self._incident_db_path,
                     dashboard_consumers=[self._consumer],
                 )
             self._pipeline = pipe
@@ -628,6 +749,11 @@ class DashboardDataService:
                 self._pipeline.stop()
             except Exception as exc:
                 logger.warning("Error stopping pipeline worker during shutdown: %s", exc)
+            if hasattr(self._pipeline, "deduplicator") and hasattr(self._pipeline.deduplicator, "close"):
+                try:
+                    self._pipeline.deduplicator.close()
+                except Exception as exc:
+                    logger.warning("Error closing incident store during shutdown: %s", exc)
         if self._owned_baseline is not None:
             try:
                 self._owned_baseline.close()
@@ -670,6 +796,8 @@ class DashboardDataService:
                 active_interface=self._selected_interface,
                 available_interfaces=iface_names,
                 collector_metrics={},
+                selected_model_profile=self._selected_model_profile or "auto",
+                selected_models_root=self._models_root,
             )
 
         try:
@@ -711,6 +839,8 @@ class DashboardDataService:
                 active_interface=self._pipeline.capture_interface or self._selected_interface,
                 available_interfaces=iface_names,
                 collector_metrics=dict(coll_metrics) if isinstance(coll_metrics, dict) else {},
+                selected_model_profile=self._selected_model_profile or "auto",
+                selected_models_root=self._models_root,
             )
         except Exception as exc:
             err_msg = f"Failed to retrieve live pipeline snapshot: {exc}"
@@ -726,6 +856,8 @@ class DashboardDataService:
                 active_interface=self._selected_interface,
                 available_interfaces=iface_names,
                 collector_metrics={},
+                selected_model_profile=self._selected_model_profile or "auto",
+                selected_models_root=self._models_root,
             )
 
     def get_model_metadata(self) -> ModelBundleMetadata | None:

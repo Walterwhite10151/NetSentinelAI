@@ -448,14 +448,25 @@ def _align_multiclass_probs(
     return aligned / safe_sums
 
 
+def _unwrap_estimator(est: Any) -> Any:
+    """Unwrap calibration / FrozenEstimator wrappers to expose underlying tree estimator."""
+    cur = est
+    for _ in range(4):
+        if type(cur).__name__ == "FrozenEstimator" and hasattr(cur, "estimator"):
+            cur = cur.estimator
+            continue
+        break
+    return cur
+
+
 def extract_tree_estimators(model: Any) -> list[Any]:
-    """Extract underlying tree estimators from a CalibratedClassifierCV or direct estimator."""
+    """Extract underlying tree estimators from a CalibratedClassifierCV, FrozenEstimator, or direct estimator."""
     if isinstance(model, CalibratedClassifierCV):
         estimators = []
         for cal_clf in model.calibrated_classifiers_:
-            estimators.append(cal_clf.estimator)
+            estimators.append(_unwrap_estimator(cal_clf.estimator))
         return estimators
-    return [model]
+    return [_unwrap_estimator(model)]
 
 
 class ModelManager:
@@ -556,6 +567,7 @@ class ModelManager:
             feature_definition=dict(self.feature_definition),
             known_limitations=dict(self.known_limitations),
             validation_metrics=dict(self.validation_metrics),
+            decision_policy=self.decision_policy.model_dump(),
         )
 
     def load_preprocessor(self) -> Any | None:
@@ -1065,6 +1077,66 @@ class ModelManager:
             byte_semantics=resolved_bs,
             feature_definition=resolved_fd,
         )
+
+    @classmethod
+    def inspect_bundle_manifest(cls, bundle_dir: str | Path) -> dict[str, Any]:
+        """Inspect a candidate bundle manifest cleanly without mutating or failing if invalid."""
+        bdir = Path(bundle_dir)
+        manifest_path = bdir / "manifest.json"
+        if not manifest_path.is_file():
+            return {
+                "profile_id": bdir.name,
+                "bundle_dir": str(bdir),
+                "bundle_version": "unavailable",
+                "schema_version": None,
+                "schema_hash": None,
+                "compatible": False,
+                "error": f"Missing manifest.json in {bdir}",
+            }
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            ver = str(manifest.get("bundle_version", "unknown"))
+            sv = str(manifest.get("schema_version", ""))
+            sh = str(manifest.get("schema_hash", ""))
+            bs = str(manifest.get("byte_semantics", "unknown"))
+            pol = manifest.get("decision_policy") if isinstance(manifest.get("decision_policy"), dict) else {}
+            verify_schema_compatibility(sv, sh)
+            missing_files = [f for f in cls.ARTIFACT_FILES if not (bdir / f).is_file()]
+            if missing_files:
+                return {
+                    "profile_id": bdir.name,
+                    "bundle_dir": str(bdir),
+                    "bundle_version": ver,
+                    "schema_version": sv,
+                    "schema_hash": sh,
+                    "byte_semantics": bs,
+                    "policy_version": pol.get("policy_version"),
+                    "compatible": False,
+                    "error": f"Missing artifact file(s): {missing_files}",
+                }
+            return {
+                "profile_id": bdir.name,
+                "bundle_dir": str(bdir),
+                "bundle_version": ver,
+                "schema_version": sv,
+                "schema_hash": sh,
+                "byte_semantics": bs,
+                "policy_version": pol.get("policy_version"),
+                "attack_threshold": pol.get("attack_threshold"),
+                "multiclass_attack_threshold": pol.get("multiclass_attack_threshold"),
+                "review_threshold": pol.get("review_threshold"),
+                "calibration_status": manifest.get("calibration_status", {}),
+                "compatible": True,
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "profile_id": bdir.name,
+                "bundle_dir": str(bdir),
+                "bundle_version": "incompatible",
+                "compatible": False,
+                "error": str(exc),
+            }
 
     @classmethod
     def discover_bundles(

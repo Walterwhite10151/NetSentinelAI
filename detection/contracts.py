@@ -376,6 +376,7 @@ class ModelBundleMetadata(BaseModel):
     feature_definition: dict[str, Any] = Field(default_factory=dict)
     known_limitations: dict[str, Any] = Field(default_factory=dict)
     validation_metrics: dict[str, ModelValidationMetrics] = Field(default_factory=dict)
+    decision_policy: dict[str, Any] = Field(default_factory=dict)
 
 
 class NetworkActivityEvent(BaseModel):
@@ -472,6 +473,7 @@ class ModelPredictionEvidence(BaseModel):
     training_provenance: dict[str, Any] = Field(default_factory=dict)
     known_limitations: dict[str, Any] = Field(default_factory=dict)
     validation_metrics: dict[str, ModelValidationMetrics] = Field(default_factory=dict)
+    decision_policy: dict[str, Any] = Field(default_factory=dict)
     model_outputs: ModelOutputsSummary | None = None
 
 

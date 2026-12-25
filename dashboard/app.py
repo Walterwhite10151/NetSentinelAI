@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -34,7 +35,13 @@ PAGES = (
 
 def _get_service() -> DashboardDataService:
     if "dashboard_service" not in st.session_state:
-        st.session_state["dashboard_service"] = DashboardDataService(mode=DashboardMode.DEMO)
+        env_mode_str = os.environ.get("NETSENTINEL_MODE", "DEMO").strip().upper()
+        init_mode = DashboardMode.LIVE if env_mode_str == "LIVE" else DashboardMode.DEMO
+        auto_cap = os.environ.get("NETSENTINEL_AUTO_CAPTURE", "0").strip() in ("1", "true", "yes")
+        st.session_state["dashboard_service"] = DashboardDataService(
+            mode=init_mode,
+            auto_start_capture=auto_cap,
+        )
     return st.session_state["dashboard_service"]
 
 
@@ -92,6 +99,31 @@ def main() -> None:
 
             if st.button("Acknowledge Degraded Warning", use_container_width=True):
                 service.acknowledge_degraded_monitoring()
+
+            st.divider()
+            st.caption("ML Bundle Profile (Explicit & Auditable)")
+            root_input = st.text_input(
+                "Models Directory",
+                value=service.selected_models_root or "",
+                placeholder="models/v2 (relative or custom directory)",
+                key="live_models_root",
+            )
+            service.set_models_root(root_input)
+            profile_opts = service.list_available_model_profiles()
+            opt_ids = [o.profile_id for o in profile_opts]
+            opt_labels = {o.profile_id: o.label for o in profile_opts}
+            cur_prof = service.selected_model_profile or "auto"
+            prof_idx = opt_ids.index(cur_prof) if cur_prof in opt_ids else 0
+            chosen_prof = st.selectbox(
+                "Model Profile",
+                options=opt_ids,
+                index=prof_idx,
+                format_func=lambda pid: opt_labels.get(pid, pid),
+                key="live_model_profile_select",
+                help="Select candidate_003, candidate_004, candidate_005, Auto-discover, or Baseline-only.",
+            )
+            if chosen_prof != (service.selected_model_profile or "auto"):
+                service.set_model_profile(chosen_prof, reload_pipeline=True)
 
         if st.button("Refresh Telemetry", use_container_width=True):
             st.rerun()

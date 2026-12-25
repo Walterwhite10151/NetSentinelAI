@@ -86,6 +86,20 @@ class OverviewMetrics:
 
 
 @dataclass(frozen=True)
+class ModelProfileOption:
+    """Selectable ML bundle profile descriptor for auditable operator configuration."""
+
+    profile_id: str
+    label: str
+    mode_kind: Literal["auto", "bundle", "baseline_only"]
+    bundle_dir: str | None = None
+    bundle_version: str = "unknown"
+    schema_compatible: bool = True
+    policy_version: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class DashboardState:
     """Immutable state snapshot handed to Streamlit pages."""
 
@@ -100,3 +114,5 @@ class DashboardState:
     active_interface: str | None = None
     available_interfaces: list[str] = field(default_factory=list)
     collector_metrics: dict[str, Any] = field(default_factory=dict)
+    selected_model_profile: str | None = None
+    selected_models_root: str | None = None
