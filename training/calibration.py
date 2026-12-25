@@ -7,6 +7,7 @@ from typing import Any, Sequence
 
 import numpy as np
 from sklearn.calibration import CalibratedClassifierCV
+from sklearn.frozen import FrozenEstimator
 from sklearn.metrics import brier_score_loss
 
 from detection.model_manager import (
@@ -312,6 +313,46 @@ def fit_calibrated_classifier(
         n_classes=n_classes,
         min_class_support=min_support,
         cv_folds_used=safe_cv,
+    )
+    return calibrated
+
+
+def fit_prefit_calibrated_classifier(
+    fitted_base_estimator: Any,
+    X_cal: np.ndarray,
+    y_cal: np.ndarray,
+    method: str = "sigmoid",
+) -> Any:
+    """Calibrate an already-fitted base estimator on a disjoint validation slice without refitting base trees.
+
+    Uses ``sklearn.frozen.FrozenEstimator`` so calibration weights fit cleanly on ``(X_cal, y_cal)``
+    while keeping full-train trees untouched and strictly prohibiting test-set involvement.
+    """
+    if method not in ("sigmoid", "isotonic"):
+        raise ValueError(f"Unsupported prefit calibration method: {method!r}. Use 'sigmoid' or 'isotonic'.")
+
+    X_arr, y_arr, _ = _validate_calibration_inputs(X_cal, y_cal, split_name="val_cal")
+    unique_classes, counts = np.unique(y_arr, return_counts=True)
+    n_classes = int(unique_classes.size)
+    min_support = int(np.min(counts))
+    if n_classes < 2 or min_support < 2:
+        raise ValueError(
+            f"Held-out calibration slice must contain >= 2 classes with >= 2 samples each "
+            f"(n_classes={n_classes}, min_support={min_support})."
+        )
+
+    calibrated = CalibratedClassifierCV(estimator=FrozenEstimator(fitted_base_estimator), method=method)
+    calibrated.fit(X_arr, y_arr)
+    _attach_calibration_metadata(
+        calibrated,
+        requested_method=f"prefit_{method}",
+        applied_method=f"prefit_{method}",
+        is_calibrated=True,
+        fallback_used=False,
+        fallback_reason=None,
+        n_classes=n_classes,
+        min_class_support=min_support,
+        cv_folds_used=0,
     )
     return calibrated
 

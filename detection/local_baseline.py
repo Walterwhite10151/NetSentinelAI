@@ -82,8 +82,10 @@ def _feature_min_scale(idx: int) -> float:
         return 0.5
     if spec.unit == "count":
         return 1.5
-    if spec.unit in ("ms", "B/s", "bytes"):
+    if spec.unit in ("ms", "bytes", "pkt/s"):
         return 25.0
+    if spec.unit == "B/s":
+        return 100.0
     return 1.0
 
 
@@ -109,6 +111,7 @@ class LocalBaselineTracker:
         alias_ttl_seconds: float | None = 86_400.0 * 7.0,
         max_categories_per_kind: int = 128,
         enable_categorical_novelty: bool = True,
+        stabilization_flows: int = 0,
     ) -> None:
         if min_warmup_flows < 2:
             raise ValueError("min_warmup_flows must be at least 2 for variance estimation.")
@@ -143,6 +146,7 @@ class LocalBaselineTracker:
         self.alias_ttl_seconds = alias_ttl_seconds
         self.max_categories_per_kind = max_categories_per_kind
         self.enable_categorical_novelty = enable_categorical_novelty
+        self.stabilization_flows = max(0, int(stabilization_flows))
 
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -805,10 +809,14 @@ class LocalBaselineTracker:
         total_ips = sum(ip_counts.values())
         if total_ips >= self.min_warmup_flows and _is_usable_ip(metadata.dst_ip):
             clean_ip = metadata.dst_ip.strip()
-            # Flag unseen dst_ip only for focused-destination devices (e.g. IoT/fixed servers),
-            # not high-cardinality browsing workstations visiting legitimate new hosts.
-            if ip_counts.get(clean_ip, 0) == 0 and len(ip_counts) <= 20:
-                anomalies.append(f"unseen_dst_ip:{clean_ip}")
+            # Flag unseen dst_ip only for tightly focused endpoints (e.g. IoT/single servers)
+            # where unique peer count is small AND a dominant peer accounts for >= 50% of traffic,
+            # avoiding false loops on generic multi-peer enterprise clients.
+            if ip_counts.get(clean_ip, 0) == 0 and len(ip_counts) <= 10:
+                max_ip_cnt = max(ip_counts.values()) if ip_counts else 0
+                top_ip_share = max_ip_cnt / float(total_ips)
+                if top_ip_share >= 0.50:
+                    anomalies.append(f"unseen_dst_ip:{clean_ip}")
 
         return anomalies
 
@@ -990,6 +998,20 @@ class LocalBaselineTracker:
 
         has_numeric_drift = len(z_scores) >= self.min_drifted_features
         has_categorical_drift = bool(cat_anomalies)
+        is_stabilizing = (
+            self.stabilization_flows > 0
+            and observed_flows < (self.min_warmup_flows + self.stabilization_flows)
+        )
+        # During optional post-warmup stabilization window, suppress mild single-feature numeric
+        # fluctuations (without categorical novelty) while still flagging sudden jumps or multi-feature drift.
+        if (
+            is_stabilizing
+            and has_numeric_drift
+            and not has_categorical_drift
+            and len(z_scores) == 1
+            and max_z < (self.drift_z_threshold * 1.5)
+        ):
+            has_numeric_drift = False
         is_drift = has_numeric_drift or has_categorical_drift
 
         anomaly_pattern: Literal["none", "warming_up", "one_off", "repeated", "sudden_shift"] = "none"
@@ -1018,7 +1040,13 @@ class LocalBaselineTracker:
                 anomaly_pattern = "one_off"
 
         if not is_drift:
-            note = "Local baseline ready."
+            if is_stabilizing:
+                note = (
+                    f"Local baseline ready (cold-start stabilizing "
+                    f"{observed_flows}/{self.min_warmup_flows + self.stabilization_flows} flows)."
+                )
+            else:
+                note = "Local baseline ready."
         else:
             parts: list[str] = []
             if drifted_names:

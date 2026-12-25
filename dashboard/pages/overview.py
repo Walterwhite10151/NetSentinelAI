@@ -70,7 +70,8 @@ def render_overview_page(state: DashboardState) -> None:
             metrics.active_devices,
             (
                 f"{metrics.verified_devices} verified · {metrics.mac_derived_devices} MAC · "
-                f"{metrics.unverified_identities} unverified · {metrics.interface_fallback_scopes} iface"
+                f"{metrics.unverified_identities} unverified · Baselines: {metrics.ready_devices} ready / "
+                f"{metrics.warming_up_devices} warming"
             ),
             accent=SOC_COLORS["blue"],
         )

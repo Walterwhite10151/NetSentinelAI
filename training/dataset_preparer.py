@@ -108,6 +108,7 @@ class DatasetPreparationConfig:
     unsupported_window_policy: Literal["mark_unsupported", "reject", "impute_constant_1"] = "mark_unsupported"
     window_seconds: float = 60.0
     require_l3_byte_parity: bool = False
+    enforce_host_disjoint: bool = False
 
     def __post_init__(self) -> None:
         total = self.train_ratio + self.val_ratio + self.test_ratio
@@ -166,9 +167,56 @@ class PreparationArtifacts:
     row_funnel: dict[str, Any]
     leakage_audit: dict[str, Any]
     warnings: list[str] = field(default_factory=list)
+    host_overlap_report: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def summarize_split_host_overlap(
+    host_train: Sequence[str],
+    host_val: Sequence[str],
+    host_test: Sequence[str],
+    *,
+    y_train: Sequence[str] | None = None,
+    y_val: Sequence[str] | None = None,
+    y_test: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Summarize per-split host sets, attack-subtype-by-host counts, and pairwise host overlap."""
+    tr_hosts = sorted({str(h) for h in host_train if str(h)})
+    va_hosts = sorted({str(h) for h in host_val if str(h)})
+    te_hosts = sorted({str(h) for h in host_test if str(h)})
+    tr_set, va_set, te_set = set(tr_hosts), set(va_hosts), set(te_hosts)
+
+    tr_va = sorted(tr_set & va_set)
+    tr_te = sorted(tr_set & te_set)
+    va_te = sorted(va_set & te_set)
+
+    def _subtype_by_host(hosts: Sequence[str], labels: Sequence[str] | None) -> dict[str, dict[str, int]]:
+        if labels is None:
+            return {}
+        out: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for h, lbl in zip(hosts, labels):
+            out[str(h)][str(lbl)] += 1
+        return {h: dict(c) for h, c in sorted(out.items())}
+
+    return {
+        "train_host_count": len(tr_hosts),
+        "val_host_count": len(va_hosts),
+        "test_host_count": len(te_hosts),
+        "train_hosts": tr_hosts,
+        "val_hosts": va_hosts,
+        "test_hosts": te_hosts,
+        "train_val_overlap": tr_va,
+        "train_test_overlap": tr_te,
+        "val_test_overlap": va_te,
+        "is_host_disjoint": not (tr_va or tr_te or va_te),
+        "subtype_by_host": {
+            "train": _subtype_by_host(host_train, y_train),
+            "val": _subtype_by_host(host_val, y_val),
+            "test": _subtype_by_host(host_test, y_test),
+        },
+    }
 
 
 def _row_keys_for_matrix(X: np.ndarray) -> list[bytes]:
@@ -802,6 +850,8 @@ class ReproducibleDatasetPreparer:
         source_files: Sequence[str] | None = None,
         extra_ingestion_metadata: dict[str, Any] | None = None,
         is_synthetic_fixture: bool = False,
+        host_groups: Sequence[str] | None = None,
+        split_roles: Sequence[str] | None = None,
     ) -> PreparationArtifacts:
         """Prepare deterministic L3-ip-total splits directly from RawNetworkFlow records.
 
@@ -862,6 +912,20 @@ class ReproducibleDatasetPreparer:
             dtype=np.float64,
         )
         protos_arr = np.asarray([str(meta.protocol) for meta in flow_metas], dtype=object)
+        if host_groups is not None:
+            host_arr: np.ndarray | None = np.asarray(
+                [str(hg) for hg, keep in zip(host_groups, valid_lbl_mask) if keep],
+                dtype=object,
+            )
+        else:
+            host_arr = np.asarray([str(meta.host_scope) for meta in flow_metas], dtype=object)
+        if split_roles is not None:
+            roles_arr: np.ndarray | None = np.asarray(
+                [str(sr).strip().lower() for sr, keep in zip(split_roles, valid_lbl_mask) if keep],
+                dtype=object,
+            )
+        else:
+            roles_arr = None
         if source_files is not None:
             src_file_arr = np.asarray(
                 [str(sf) for sf, keep in zip(source_files, valid_lbl_mask) if keep],
@@ -903,6 +967,8 @@ class ReproducibleDatasetPreparer:
             warnings=warnings,
             feature_source=f"raw_flows:{spec.name}",
             is_synthetic_fixture=is_synthetic_fixture,
+            host_arr=host_arr,
+            roles_arr=roles_arr,
         )
 
     def prepare_from_pcap(
@@ -1079,6 +1145,8 @@ class ReproducibleDatasetPreparer:
         warnings: list[str],
         feature_source: str,
         is_synthetic_fixture: bool,
+        host_arr: np.ndarray | None = None,
+        roles_arr: np.ndarray | None = None,
     ) -> PreparationArtifacts:
         cfg = self.config
 
@@ -1099,6 +1167,8 @@ class ReproducibleDatasetPreparer:
         src_clean = src_file_arr[clean_kept_mask]
         ts_clean = ts_sec_arr[clean_kept_mask]
         protos_clean = protos_arr[clean_kept_mask] if protos_arr is not None else None
+        host_clean = host_arr[clean_kept_mask] if host_arr is not None else None
+        roles_clean = roles_arr[clean_kept_mask] if roles_arr is not None else None
 
         # 4. Separate UNKNOWN/OOD labels BEFORE supervised deduplication & splitting
         unknown_mask = np.asarray([str(lbl) == UNKNOWN_LABEL for lbl in norm_clean], dtype=bool)
@@ -1115,6 +1185,8 @@ class ReproducibleDatasetPreparer:
         src_sup = src_clean[sup_mask]
         ts_sup = ts_clean[sup_mask]
         protos_sup = protos_clean[sup_mask] if protos_clean is not None else None
+        host_sup = host_clean[sup_mask] if host_clean is not None else None
+        roles_sup = roles_clean[sup_mask] if roles_clean is not None else None
 
         if len(X_sup) < 3:
             raise ValueError(f"Insufficient valid supervised rows ({len(X_sup)}) to prepare train/val/test splits.")
@@ -1138,15 +1210,31 @@ class ReproducibleDatasetPreparer:
         src_dedup = src_sup[dedup_idx]
         ts_dedup = ts_sup[dedup_idx]
         protos_dedup = protos_sup[dedup_idx] if protos_sup is not None else None
+        host_dedup = host_sup[dedup_idx] if host_sup is not None else src_dedup
+        roles_dedup = roles_sup[dedup_idx] if roles_sup is not None else None
 
-        # 6. Chronological within-file, within-class split with embargo
-        tr_idx, va_idx, te_idx, emb_idx, split_meta, split_warnings = _split_within_file_class_chronological(
-            labels=y_dedup,
-            source_files=src_dedup,
-            timestamps_sec=ts_dedup,
-            cfg=cfg,
-        )
-        warnings.extend(split_warnings)
+        # 6. Explicit host-role partitioning OR chronological within-file/class split with embargo
+        if roles_dedup is not None and all(r in ("train", "val", "test") for r in roles_dedup.tolist()):
+            tr_idx = np.asarray([i for i, r in enumerate(roles_dedup.tolist()) if r == "train"], dtype=np.int64)
+            va_idx = np.asarray([i for i, r in enumerate(roles_dedup.tolist()) if r == "val"], dtype=np.int64)
+            te_idx = np.asarray([i for i, r in enumerate(roles_dedup.tolist()) if r == "test"], dtype=np.int64)
+            emb_idx = np.asarray([], dtype=np.int64)
+            split_meta = {
+                "strategy": "explicit_host_disjoint_roles",
+                "requested_embargo_rows_per_boundary": 0,
+                "applied_embargo_rows": 0,
+                "strict_embargo": False,
+                "affected_strata": [],
+                "per_stratum_counts": [],
+            }
+        else:
+            tr_idx, va_idx, te_idx, emb_idx, split_meta, split_warnings = _split_within_file_class_chronological(
+                labels=y_dedup,
+                source_files=src_dedup,
+                timestamps_sec=ts_dedup,
+                cfg=cfg,
+            )
+            warnings.extend(split_warnings)
 
         # 7. Fit FlowPreprocessor (including any scaling) STRICTLY on train split only
         if len(tr_idx) == 0 or len(va_idx) == 0 or len(te_idx) == 0:
@@ -1202,6 +1290,22 @@ class ReproducibleDatasetPreparer:
         if has_leakage:
             raise RuntimeError(
                 f"ReproducibleDatasetPreparer detected cross-split leakage: {leakage_report.to_dict()}"
+            )
+
+        host_overlap_report = summarize_split_host_overlap(
+            host_dedup[tr_idx][tr_kept].tolist(),
+            host_dedup[va_idx][va_kept].tolist(),
+            host_dedup[te_idx][te_kept].tolist(),
+            y_train=orig_train.tolist(),
+            y_val=orig_val.tolist(),
+            y_test=orig_test.tolist(),
+        )
+        if cfg.enforce_host_disjoint and not host_overlap_report["is_host_disjoint"]:
+            raise ValueError(
+                f"Host-disjoint split required (enforce_host_disjoint=True), but overlapping hosts found: "
+                f"train∩val={host_overlap_report['train_val_overlap']}, "
+                f"train∩test={host_overlap_report['train_test_overlap']}, "
+                f"val∩test={host_overlap_report['val_test_overlap']}."
             )
 
         # 9. Export split archives + preprocessor + OOD/monitoring artifacts
@@ -1310,7 +1414,8 @@ class ReproducibleDatasetPreparer:
             },
             "missing_classes_by_split": missing_by_split,
             "deduplication_statistics": dedup_stats,
-            "split_strategy": cfg.split_strategy,
+            "split_strategy": cfg.split_strategy if roles_dedup is None else split_meta["strategy"],
+            "host_overlap_report": host_overlap_report,
             "split_configuration": {
                 "train_ratio": cfg.train_ratio,
                 "val_ratio": cfg.val_ratio,
@@ -1352,6 +1457,7 @@ class ReproducibleDatasetPreparer:
             "deduplication_report": dedup_stats,
             "split_report": split_meta,
             "leakage_audit": leakage_report.to_dict(),
+            "host_overlap_report": host_overlap_report,
             "preprocessing_reports": {
                 "train": tr_prep_report.to_dict(),
                 "val": va_prep_report.to_dict(),
@@ -1385,4 +1491,5 @@ class ReproducibleDatasetPreparer:
             row_funnel=row_funnel,
             leakage_audit=leakage_report.to_dict(),
             warnings=warnings,
+            host_overlap_report=host_overlap_report,
         )

@@ -81,6 +81,8 @@ class OverviewMetrics:
     processing_errors: int = 0
     active_overload: bool = False
     recovered_since_overflow: bool = False
+    warming_up_devices: int = 0
+    ready_devices: int = 0
 
 
 @dataclass(frozen=True)

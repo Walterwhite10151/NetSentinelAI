@@ -177,6 +177,8 @@ def compute_overview_metrics(
             iface_fallback += 1
         else:
             unverified_id += 1
+    warming_up_cnt = sum(1 for d in snapshot.device_inventory if d.baseline_status != "READY")
+    ready_cnt = len(snapshot.device_inventory) - warming_up_cnt
     unverified = mac_derived + unverified_id + iface_fallback
 
     flows_processed = int(
@@ -243,6 +245,8 @@ def compute_overview_metrics(
         processing_errors=int(snapshot.pipeline_health.get("processing_errors", snapshot.pipeline_health.get("inference_errors", 0))),
         active_overload=bool(snapshot.pipeline_health.get("active_overload", False)),
         recovered_since_overflow=bool(snapshot.pipeline_health.get("recovered_since_overflow", False)),
+        warming_up_devices=warming_up_cnt,
+        ready_devices=ready_cnt,
     )
 
 
