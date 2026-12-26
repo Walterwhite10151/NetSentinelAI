@@ -126,9 +126,10 @@ Open `http://127.0.0.1:8501` in a local browser.
    - **Capture State** transitions `starting -> running` (or reports explicit `error` if permissions/NIC fail).
    - **Model Profile** shows the chosen bundle ID/version, schema `2.0.0`, calibration state, and decision thresholds on **Model Insights**.
    - **Live Network Monitor** increments captured/processed packet counters, emitted flows, queue high-water mark, and any `dropped` / `degraded_monitoring` warnings.
+   - **Threat Detection** paginates alert cards (`Alerts per page` default `10`, options `[10, 25, 50, 100]`) so page switches remain responsive under high alert counts while retaining 100% of underlying alerts and incidents.
 2. **Safe Shutdown:**
-   - Click **Stop Capture** in **Live Network Monitor** (or sidebar capture controls) so `capture_state` transitions `stopping -> stopped`, flushing bounded queues before terminating Streamlit (`Ctrl+C` in the terminal).
-   - Stopping via the UI or clean Streamlit shutdown calls `DashboardDataService.shutdown()` -> `NetSentinelPipeline.shutdown()`, which stops `NetworkCollector`, drains pending batches, and cleanly closes SQLite connections (`netsentinel_baselines.db` and `netsentinel_incidents.db`).
+   - Click **Stop Capture** in the sidebar so `capture_state` transitions `stopping -> stopped`, flushing bounded queues before terminating Streamlit (`Ctrl+C` in the terminal).
+   - Stopping via the UI or clean Streamlit shutdown calls `DashboardDataService.shutdown()` -> `NetSentinelPipeline.shutdown()`, which stops `NetworkCollector`, drains pending batches, and cleanly closes SQLite connections (`netsentinel_baselines.db` and `netsentinel_incidents.db`) with zero orphan worker threads.
 
 ---
 
