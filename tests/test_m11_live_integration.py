@@ -20,7 +20,7 @@ from scripts.start_netsentinel import run_preflight_checks
 from tests.helpers.synthetic_data import generate_synthetic_flows
 
 
-def _attack_flow(fid: str, ts: datetime, *, src_ip: str = "10.9.9.9") -> RawNetworkFlow:
+def _attack_flow(fid: str, ts: datetime, *, src_ip: str = "10.9.9.9", dst_port: int = 22) -> RawNetworkFlow:
     df, y = generate_synthetic_flows(n_per_class=10, seed=42)
     r = df[y == "BRUTE_FORCE"].iloc[0]
     return RawNetworkFlow(
@@ -29,7 +29,7 @@ def _attack_flow(fid: str, ts: datetime, *, src_ip: str = "10.9.9.9") -> RawNetw
         src_ip=src_ip,
         dst_ip="192.168.10.20",
         src_port=51234,
-        dst_port=22,
+        dst_port=dst_port,
         protocol="TCP",
         flow_duration_ms=float(r["flow_duration_ms"]),
         total_fwd_packets=max(1, int(round(r["total_fwd_packets"]))),
@@ -236,3 +236,80 @@ def test_m11_launcher_preflight_checks_validates_config(
     )
     assert rep_bad_iface["selected_interface_found"] is False
     assert any("NoSuchNIC_ABC" in e for e in rep_bad_iface["errors"])
+
+
+def test_m11_threat_detection_pagination_preserves_underlying_data_and_counts(
+    trained_model_manager: ModelManager, tmp_path: Path, monkeypatch
+):
+    """Pagination must cap UI alert cards without truncating underlying alerts, counts, filters, or incidents."""
+    from dashboard.pages.threat_detection import paginate_alerts
+
+    items = list(range(25))
+    slice1, p1, tp1, s1, e1 = paginate_alerts(items, page=1, page_size=10)
+    assert slice1 == list(range(10))
+    assert (p1, tp1, s1, e1) == (1, 3, 1, 10)
+
+    slice3, p3, tp3, s3, e3 = paginate_alerts(items, page=99, page_size=10)
+    assert slice3 == list(range(20, 25))
+    assert (p3, tp3, s3, e3) == (3, 3, 21, 25)
+    assert len(items) == 25
+
+    empty_slice, pe, tpe, se, ee = paginate_alerts([], page=2, page_size=10)
+    assert empty_slice == []
+    assert (pe, tpe, se, ee) == (1, 1, 0, 0)
+
+    # Generate > 10 real pipeline alerts and verify full counts & filtering remain intact in Streamlit UI
+    base_db = tmp_path / "pag_base.db"
+    inc_db = tmp_path / "pag_inc.db"
+    bundle_dir = tmp_path / "pag_bundle"
+    trained_model_manager.save_bundle(bundle_dir)
+    t0 = datetime(2026, 4, 3, 12, 0, 0, tzinfo=timezone.utc)
+
+    pipe = NetSentinelPipeline(
+        model_bundle_dir=bundle_dir,
+        baseline_tracker=LocalBaselineTracker(db_path=base_db, min_warmup_flows=20),
+        incident_db_path=inc_db,
+        auto_discover_models=False,
+    )
+    flows = [
+        _attack_flow(
+            f"pag-{idx}",
+            t0 + timedelta(seconds=idx),
+            src_ip=f"10.9.9.{1 + idx}",
+            dst_port=2200 + idx,
+        )
+        for idx in range(15)
+    ]
+    out = pipe.process_flows(flows)
+    assert len(out.snapshot.active_alerts) == 15
+    assert len(out.snapshot.incident_history) == 15
+    pipe.shutdown(close_baseline=True)
+
+    monkeypatch.setenv("NETSENTINEL_MODE", "LIVE")
+    monkeypatch.setenv("NETSENTINEL_AUTO_CAPTURE", "0")
+    monkeypatch.setenv("NETSENTINEL_MODELS_ROOT", str(tmp_path))
+    monkeypatch.setenv("NETSENTINEL_MODEL_PROFILE", "pag_bundle")
+    monkeypatch.setenv("NETSENTINEL_BASELINE_DB", str(base_db))
+    monkeypatch.setenv("NETSENTINEL_INCIDENT_DB", str(inc_db))
+
+    app_file = str(Path(__file__).resolve().parent.parent / "dashboard" / "app.py")
+    at = AppTest.from_file(app_file, default_timeout=15)
+    at.run()
+    at.sidebar.radio[1].set_value("Threat Detection").run()
+    assert not at.exception
+
+    # Page 1 should show 10 expander cards while preserving all 15 alerts & matching count
+    assert len(at.expander) == 10
+    assert any("Showing 1–10 of 15 matching alert(s)" in c.value for c in at.caption)
+    # Navigating to page 2 shows remaining 5 expanders
+    at.number_input[0].set_value(2).run()
+    assert not at.exception
+    assert len(at.expander) == 5
+    assert any("Showing 11–15 of 15 matching alert(s)" in c.value for c in at.caption)
+
+    # Underlying snapshot still retains all 15 alerts and 15 incidents
+    svc = at.session_state["dashboard_service"]
+    snap = svc.get_state().snapshot
+    assert len(snap.active_alerts) == 15
+    assert len(snap.incident_history) == 15
+    svc.shutdown()

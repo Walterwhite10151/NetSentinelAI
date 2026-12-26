@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+from typing import Any
+
 import pandas as pd
 import streamlit as st
 
@@ -17,6 +20,30 @@ from dashboard.models import DashboardMode, DashboardState
 from dashboard.service import filter_alerts
 from dashboard.theme import SOC_COLORS
 from detection.schema import Verdict
+
+DEFAULT_ALERTS_PAGE_SIZE = 10
+ALERT_PAGE_SIZE_OPTIONS = [10, 25, 50, 100]
+
+
+def paginate_alerts(
+    alerts: list[Any],
+    *,
+    page: int = 1,
+    page_size: int = DEFAULT_ALERTS_PAGE_SIZE,
+) -> tuple[list[Any], int, int, int, int]:
+    """Slice filtered alerts for bounded UI rendering without mutating underlying alert lists.
+
+    Returns ``(page_items, clamped_page, total_pages, start_idx_1based, end_idx_1based)``.
+    """
+    if not alerts:
+        return ([], 1, 1, 0, 0)
+    safe_page_size = max(1, int(page_size))
+    total = len(alerts)
+    total_pages = max(1, math.ceil(total / safe_page_size))
+    safe_page = min(max(1, int(page)), total_pages)
+    start0 = (safe_page - 1) * safe_page_size
+    end0 = min(start0 + safe_page_size, total)
+    return (alerts[start0:end0], safe_page, total_pages, start0 + 1, end0)
 
 
 def render_threat_detection_page(state: DashboardState) -> None:
@@ -83,7 +110,49 @@ def render_threat_detection_page(state: DashboardState) -> None:
         render_empty_state("No Matching Alerts", "Adjust filters to inspect threat alerts.")
         return
 
-    for alert in filtered:
+    filter_sig = (sel_verdict, sel_sev, sel_dev, search_q)
+    if st.session_state.get("td_filter_sig") != filter_sig:
+        st.session_state["td_filter_sig"] = filter_sig
+        st.session_state["td_page"] = 1
+
+    p1, p2, p3 = st.columns([1.2, 1.0, 2.8])
+    with p1:
+        page_size = int(
+            st.selectbox(
+                "Alerts per page",
+                ALERT_PAGE_SIZE_OPTIONS,
+                index=0,
+                key="td_page_size",
+            )
+        )
+    total_pages = max(1, math.ceil(len(filtered) / page_size))
+    cur_raw_page = int(st.session_state.get("td_page", 1))
+    st.session_state["td_page"] = min(max(1, cur_raw_page), total_pages)
+
+    with p2:
+        page_num = int(
+            st.number_input(
+                "Page",
+                min_value=1,
+                max_value=total_pages,
+                step=1,
+                key="td_page",
+            )
+        )
+
+    page_alerts, cur_page, total_pages, start_i, end_i = paginate_alerts(
+        filtered,
+        page=page_num,
+        page_size=page_size,
+    )
+    with p3:
+        st.markdown("<div style='padding-top:1.9rem;'></div>", unsafe_allow_html=True)
+        st.caption(
+            f"Showing {start_i}–{end_i} of {len(filtered)} matching alert(s) "
+            f"(Page {cur_page} of {total_pages}; {len(alerts)} active alert(s) retained)."
+        )
+
+    for alert in page_alerts:
         dev = alert.device_id or alert.host_scope
         classification = alert.predicted_class or "Unclassified (Anomaly / OOD)"
         st.markdown(
