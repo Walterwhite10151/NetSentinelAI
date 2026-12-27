@@ -108,6 +108,15 @@ def collect_checkpoint(
                 }
             )
 
+    incidents_by_verdict: dict[str, int] = {}
+    incidents_by_origin: dict[str, int] = {}
+    if snap and snap.incident_history:
+        for inc in snap.incident_history:
+            v_key = inc.latest_alert.verdict.value
+            o_key = inc.latest_alert.decision_breakdown.detection_origin
+            incidents_by_verdict[v_key] = incidents_by_verdict.get(v_key, 0) + 1
+            incidents_by_origin[o_key] = incidents_by_origin.get(o_key, 0) + 1
+
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "elapsed_sec": round(elapsed_sec, 2),
@@ -124,6 +133,12 @@ def collect_checkpoint(
         "batches_dropped": int(tel.get("batches_dropped_queue_full", 0)),
         "queue_hwm": int(tel.get("queue_high_water_mark", 0)),
         "processing_errors": int(tel.get("processing_errors", 0)),
+        "inference_latency_ms": {
+            "last": tel.get("last_batch_latency_ms", 0.0),
+            "mean": tel.get("mean_batch_latency_ms", 0.0),
+            "p95": tel.get("p95_batch_latency_ms", 0.0),
+            "max": tel.get("max_batch_latency_ms", 0.0),
+        },
         "degraded_monitoring": bool(ov.degraded_monitoring) if ov else False,
         "active_devices": ov.active_devices if ov else 0,
         "verified_devices": ov.verified_devices if ov else 0,
@@ -136,6 +151,8 @@ def collect_checkpoint(
         "analyst_review": ov.analyst_review_count if ov else 0,
         "anomalies": ov.suspicious_anomaly_count if ov else 0,
         "total_incidents": ov.total_incidents if ov else 0,
+        "incidents_by_verdict": incidents_by_verdict,
+        "incidents_by_detection_origin": incidents_by_origin,
         "baseline_db_bytes": baseline_db_path.stat().st_size if baseline_db_path.exists() else 0,
         "baseline_wal_bytes": b_wal.stat().st_size if b_wal.exists() else 0,
         "incident_db_bytes": incident_db_path.stat().st_size if incident_db_path.exists() else 0,

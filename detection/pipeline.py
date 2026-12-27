@@ -6,6 +6,7 @@ import hashlib
 import logging
 import queue
 import threading
+import time
 from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
@@ -102,6 +103,8 @@ class AlertDeduplicator:
         self._incidents: OrderedDict[str, IncidentHistoryRecord] = OrderedDict()
         self._seq: int = 0
         self._deduplicated_count: int = 0
+        self._fallback_persistence_errors: int = 0
+        self._last_fallback_persistence_error: str | None = None
         self._store: SQLiteIncidentStore | None = (
             SQLiteIncidentStore(
                 db_path=incident_db_path,
@@ -157,8 +160,7 @@ class AlertDeduplicator:
                     self._deduplicated_count += 1
                     self._seq += 1
                     seq_snap = self._seq
-                    if self._store is not None:
-                        self._store.upsert_incident(updated, seq=seq_snap, max_incidents=self.max_incidents)
+                    self._persist_record(updated, seq=seq_snap)
                     return False, updated
 
             self._seq += 1
@@ -177,9 +179,18 @@ class AlertDeduplicator:
                 self._incidents.popitem(last=False)
             self._incidents[alert.incident_key] = record
             self._incidents.move_to_end(alert.incident_key)
-            if self._store is not None:
-                self._store.upsert_incident(record, seq=seq_snap, max_incidents=self.max_incidents)
+            self._persist_record(record, seq=seq_snap)
             return True, record
+
+    def _persist_record(self, record: IncidentHistoryRecord, *, seq: int) -> None:
+        if self._store is None:
+            return
+        try:
+            self._store.upsert_incident(record, seq=seq, max_incidents=self.max_incidents)
+        except Exception as exc:
+            self._fallback_persistence_errors += 1
+            self._last_fallback_persistence_error = f"Incident DB write failed cleanly: {exc}"
+            logger.warning("%s", self._last_fallback_persistence_error)
 
     def list_incidents(self, limit: int = 100) -> list[IncidentHistoryRecord]:
         with self._lock:
@@ -194,8 +205,19 @@ class AlertDeduplicator:
 
     def get_persistence_status(self) -> dict[str, Any]:
         if self._store is None:
-            return {"enabled": False, "persistence_errors": 0, "persistence_degraded": False}
-        return self._store.get_status()
+            return {
+                "enabled": False,
+                "persistence_errors": self._fallback_persistence_errors,
+                "persistence_degraded": self._fallback_persistence_errors > 0,
+                "last_persistence_error": self._last_fallback_persistence_error,
+            }
+        status = dict(self._store.get_status())
+        total_errors = int(status.get("persistence_errors", 0)) + self._fallback_persistence_errors
+        status["persistence_errors"] = total_errors
+        status["persistence_degraded"] = bool(status.get("persistence_degraded")) or (total_errors > 0)
+        if not status.get("last_persistence_error") and self._last_fallback_persistence_error:
+            status["last_persistence_error"] = self._last_fallback_persistence_error
+        return status
 
     def close(self) -> None:
         if self._store is not None:
@@ -338,6 +360,8 @@ class NetSentinelPipeline:
         self._batches_processed_since_overflow: int = 0
         self._last_overflow_utc: datetime | None = None
         self._last_recovery_utc: datetime | None = None
+        self._batch_latencies_ms: deque[float] = deque(maxlen=256)
+        self._last_batch_latency_ms: float = 0.0
 
         self._pending_queue: queue.Queue[list[RawNetworkFlow]] = queue.Queue(
             maxsize=self._max_pending_batches
@@ -745,6 +769,20 @@ class NetSentinelPipeline:
                 "batches_processed_since_overflow": self._batches_processed_since_overflow,
                 "last_overflow_utc": self._last_overflow_utc.isoformat() if self._last_overflow_utc else None,
                 "last_recovery_utc": self._last_recovery_utc.isoformat() if self._last_recovery_utc else None,
+                "last_batch_latency_ms": round(self._last_batch_latency_ms, 3),
+                "mean_batch_latency_ms": round(
+                    sum(self._batch_latencies_ms) / len(self._batch_latencies_ms), 3
+                )
+                if self._batch_latencies_ms
+                else 0.0,
+                "p95_batch_latency_ms": round(
+                    sorted(self._batch_latencies_ms)[int(0.95 * (len(self._batch_latencies_ms) - 1))], 3
+                )
+                if self._batch_latencies_ms
+                else 0.0,
+                "max_batch_latency_ms": round(max(self._batch_latencies_ms), 3)
+                if self._batch_latencies_ms
+                else 0.0,
                 "degraded_monitoring": bool(degraded_reasons),
                 "degraded_reasons": degraded_reasons,
                 "incident_persistence": pers_status,
@@ -775,6 +813,7 @@ class NetSentinelPipeline:
                 ml_available=self.ml_available,
             )
 
+        t_proc0 = time.perf_counter()
         batch: ProcessedFlowBatch = self.preprocessor.transform(raw_flows)
         verify_schema_compatibility(batch.schema_version, batch.schema_hash)
         if not batch.records:
@@ -863,9 +902,12 @@ class NetSentinelPipeline:
                 if is_new:
                     new_alerts.append(alert)
 
+        batch_latency_ms = (time.perf_counter() - t_proc0) * 1000.0
         with self._lock:
             self._batches_processed += 1
             self._flows_processed += len(report.results)
+            self._last_batch_latency_ms = batch_latency_ms
+            self._batch_latencies_ms.append(batch_latency_ms)
             if self._batches_dropped_queue_full > 0:
                 self._batches_processed_since_overflow += 1
                 if self._pending_queue.qsize() == 0 and self._last_recovery_utc is None:
@@ -1154,6 +1196,10 @@ class NetSentinelPipeline:
                 "can_acknowledge_degraded": q_tel["can_acknowledge_degraded"],
                 "degraded_monitoring": q_tel["degraded_monitoring"],
                 "degraded_reasons": list(q_tel["degraded_reasons"]),
+                "last_batch_latency_ms": q_tel["last_batch_latency_ms"],
+                "mean_batch_latency_ms": q_tel["mean_batch_latency_ms"],
+                "p95_batch_latency_ms": q_tel["p95_batch_latency_ms"],
+                "max_batch_latency_ms": q_tel["max_batch_latency_ms"],
                 "deduplicated_alerts": self.deduplicator.deduplicated_count,
                 "incident_persistence": self.deduplicator.get_persistence_status(),
                 "model_load_error": self._model_load_error,
