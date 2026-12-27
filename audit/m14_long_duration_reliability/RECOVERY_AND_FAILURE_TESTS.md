@@ -1,0 +1,18 @@
+# NetSentinel AI 2.0 — Recovery & Failure Reliability Tests (M14)
+
+All recovery, interruption, overflow, shutdown, and SQLite durability checks were verified against actual production modules without weakening assertions or masking losses.
+
+---
+
+## 1. Recovery & Reliability Test Matrix (`tests/test_m14_long_duration_reliability.py` & Cross-Milestone Suite)
+
+| Reliability Scenario | Test / Script Mechanism | Observed Behavior & Assertions Verified | Status |
+| :--- | :--- | :--- | :--- |
+| **1. Capture Interruption & Recovery** | `test_m14_capture_interruption_recovery_and_dashboard_restart` (`_FlakyCollector` throwing `OSError` on poll #1, then restarting cleanly) | `capture_state` transitions immediately to `"error"` exposing `capture_error="Simulated passive NIC link reset"` with zero silent DEMO fallback; calling `start_live_capture()` restores `"running"` and processes subsequent recovered flows (`recent_activity >= 1`). | **PASS** |
+| **2. Dashboard Restart During Monitoring** | `test_m14_capture_interruption_recovery_and_dashboard_restart` + M13 `300s` & M12 `180s` `Wi-Fi` restarts | Recreating `DashboardDataService(mode=DashboardMode.LIVE)` on existing SQLite DBs cleanly passes `manage_db.py verify` and restores device inventory & incidents without resetting baseline counts. | **PASS** |
+| **3. SQLite Write Failure Survival (Capture Isolation)** | `test_m14_sqlite_write_failure_survival_and_incident_recovery` (injecting `sqlite3.OperationalError` on `upsert_incident`) | Initial test exposed uncaught exception escaping `AlertDeduplicator.record()`; hardened `AlertDeduplicator._persist_record()` + `get_persistence_status()` (`detection/pipeline.py`). Post-fix: pipeline/capture worker **does not crash**, snapshot stays valid, and `persistence_degraded=True` + `degraded_monitoring=True` surface loudly. | **PASS *(Fixed in M14)*** |
+| **4. Corrupt SQLite Incident Recovery from Backup** | `test_m14_sqlite_write_failure_survival_and_incident_recovery` (overwriting `.db` with corrupt bytes -> `SQLiteIncidentStore.restore_database()`) | Atomic staging check + WAL/SHM cleanup + `os.replace` restores backup cleanly (`ok=True`); fresh `DashboardDataService` reloads persisted incidents (`>= 1`). | **PASS** |
+| **5. Baseline Persistence Across Restart** | Verified in M13/M14 SQLite baseline tests + `300s` `Wi-Fi` run (`extended_baseline.db`) | `observed_flows`, Welford mean/M2, categorical sets, and warmup vectors survive `close()` and restart with `PRAGMA quick_check` `ok=True`. | **PASS** |
+| **6. Graceful Shutdown & Queue Drain** | `test_m14_queue_overflow_degraded_visibility_recovery_and_graceful_drain` + M12/M13 live `Wi-Fi` runs (`10.53 ms` / `13.31 ms`) | `stop()` drains queued pending batches (`batches_processed == 2`, `pending_batches == 0`), `shutdown()` joins workers with zero lingering `netsentinel-detection-pipeline` / non-main threads, and checkpoints WAL (`wal_bytes = 0`). | **PASS** |
+| **7. Queue Overflow & Degraded-State Visibility** | `test_m14_queue_overflow_degraded_visibility_recovery_and_graceful_drain` (`max_pending_batches=2`, 3rd batch rejected) | `submit_flows()` returns `False`, sets `degraded_monitoring=True`, increments `batches_dropped_queue_full=1` & `flows_dropped_queue_full=2`, blocks premature `acknowledge_degraded_state()` (`False`) while overloaded, transitions `recovered_since_overflow=True` after draining, and preserves drop counters after explicit acknowledgment. | **PASS** |
+| **8. Inference Latency Telemetry** | `test_m14_batch_latency_telemetry_and_checkpoint_reporting` | Pipeline records `last_batch_latency_ms`, `mean_batch_latency_ms`, `p95_batch_latency_ms`, `max_batch_latency_ms`, and extended checkpoints include latency + verdict/origin maps. | **PASS** |
