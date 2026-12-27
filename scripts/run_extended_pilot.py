@@ -33,6 +33,61 @@ from dashboard.service import DashboardDataService, compute_overview_metrics
 from scripts.start_netsentinel import run_preflight_checks
 
 
+def get_power_status() -> dict[str, Any]:
+    """Query host AC power and battery state via Win32 GetSystemPowerStatus when available."""
+    if os.name != "nt":
+        return {"supported": False, "ac_online": None, "charging": None, "battery_percent": None}
+
+    class _SYSTEM_POWER_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("ACLineStatus", wintypes.BYTE),
+            ("BatteryFlag", wintypes.BYTE),
+            ("BatteryLifePercent", wintypes.BYTE),
+            ("SystemStatusFlag", wintypes.BYTE),
+            ("BatteryLifeTime", wintypes.DWORD),
+            ("BatteryFullLifeTime", wintypes.DWORD),
+        ]
+
+    sps = _SYSTEM_POWER_STATUS()
+    ok = ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps))
+    if not ok:
+        return {"supported": False, "ac_online": None, "charging": None, "battery_percent": None}
+    ac_online: bool | None = None if sps.ACLineStatus == 255 else bool(sps.ACLineStatus == 1)
+    charging: bool | None = None if sps.BatteryFlag == 255 else bool(sps.BatteryFlag & 8)
+    pct: int | None = None if sps.BatteryLifePercent > 100 else int(sps.BatteryLifePercent)
+    return {
+        "supported": True,
+        "ac_online": ac_online,
+        "charging": charging,
+        "battery_percent": pct,
+        "battery_flag": int(sps.BatteryFlag),
+    }
+
+
+class _WindowsKeepAwake:
+    """Prevent Windows idle system standby during long-duration monitoring without changing user settings."""
+
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = bool(enabled) and (os.name == "nt")
+        self.active = False
+
+    def __enter__(self) -> "_WindowsKeepAwake":
+        if self.enabled:
+            res = ctypes.windll.kernel32.SetThreadExecutionState(
+                self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED
+            )
+            self.active = bool(res)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self.enabled and self.active:
+            ctypes.windll.kernel32.SetThreadExecutionState(self.ES_CONTINUOUS)
+            self.active = False
+
+
 def get_process_memory_mb() -> dict[str, float]:
     """Return OS working-set and private bytes (Windows K32) or portable fallback."""
     if os.name == "nt":
@@ -160,6 +215,7 @@ def collect_checkpoint(
         "memory_mb": get_process_memory_mb(),
         "cpu_sec_cum": round(cpu_sec_cum, 3),
         "active_threads": len(threading.enumerate()),
+        "power_status": get_power_status(),
         "devices": devices_summary,
     }
 
@@ -175,6 +231,8 @@ def run_extended_session(
     max_incidents: int = 2000,
     retention_days: float | None = None,
     verify_restart: bool = True,
+    require_ac: bool = False,
+    keep_awake: bool = True,
 ) -> dict[str, Any]:
     """Run a passive-only extended live capture session and write preserved telemetry."""
     out_dir = Path(output_dir)
@@ -184,6 +242,12 @@ def run_extended_session(
     arch_dir = out_dir / "incident_archives"
     checkpoints_path = out_dir / "checkpoints.jsonl"
     summary_path = out_dir / "session_summary.json"
+
+    power_preflight = get_power_status()
+    if require_ac and power_preflight.get("supported") and power_preflight.get("ac_online") is not True:
+        raise RuntimeError(
+            f"Extended soak blocked: AC power required (--require-ac), observed {power_preflight}"
+        )
 
     preflight = run_preflight_checks(
         mode="LIVE",
@@ -226,49 +290,55 @@ def run_extended_session(
 
     checkpoints: list[dict[str, Any]] = []
     degraded_intervals = 0
+    ac_offline_intervals = 0
     capture_errors_seen: list[str] = []
     t_start = time.perf_counter()
     c_start = time.process_time()
     post_stop_state = "unknown"
     shutdown_ms = 0.0
     interrupted = False
+    keep_awake_active = False
 
     try:
-        while not stop_event.is_set():
-            elapsed = time.perf_counter() - t_start
-            remaining = duration_seconds - elapsed
-            if remaining <= 0:
-                break
-            step = min(sample_interval_seconds, remaining)
-            if stop_event.wait(timeout=step):
-                interrupted = True
-                break
-            cp = collect_checkpoint(
-                svc,
-                elapsed_sec=time.perf_counter() - t_start,
-                cpu_sec_cum=time.process_time() - c_start,
-                baseline_db_path=b_db,
-                incident_db_path=i_db,
-            )
-            checkpoints.append(cp)
-            if cp["degraded_monitoring"]:
-                degraded_intervals += 1
-            if cp["capture_error"] and cp["capture_error"] not in capture_errors_seen:
-                capture_errors_seen.append(cp["capture_error"])
-            with checkpoints_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(cp) + "\n")
+        with _WindowsKeepAwake(enabled=keep_awake) as awake_guard:
+            keep_awake_active = awake_guard.active
+            while not stop_event.is_set():
+                elapsed = time.perf_counter() - t_start
+                remaining = duration_seconds - elapsed
+                if remaining <= 0:
+                    break
+                step = min(sample_interval_seconds, remaining)
+                if stop_event.wait(timeout=step):
+                    interrupted = True
+                    break
+                cp = collect_checkpoint(
+                    svc,
+                    elapsed_sec=time.perf_counter() - t_start,
+                    cpu_sec_cum=time.process_time() - c_start,
+                    baseline_db_path=b_db,
+                    incident_db_path=i_db,
+                )
+                checkpoints.append(cp)
+                if cp["degraded_monitoring"]:
+                    degraded_intervals += 1
+                if cp.get("power_status", {}).get("ac_online") is False:
+                    ac_offline_intervals += 1
+                if cp["capture_error"] and cp["capture_error"] not in capture_errors_seen:
+                    capture_errors_seen.append(cp["capture_error"])
+                with checkpoints_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(cp) + "\n")
 
-        if not checkpoints or interrupted:
-            cp_final = collect_checkpoint(
-                svc,
-                elapsed_sec=time.perf_counter() - t_start,
-                cpu_sec_cum=time.process_time() - c_start,
-                baseline_db_path=b_db,
-                incident_db_path=i_db,
-            )
-            checkpoints.append(cp_final)
-            with checkpoints_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(cp_final) + "\n")
+            if not checkpoints or interrupted:
+                cp_final = collect_checkpoint(
+                    svc,
+                    elapsed_sec=time.perf_counter() - t_start,
+                    cpu_sec_cum=time.process_time() - c_start,
+                    baseline_db_path=b_db,
+                    incident_db_path=i_db,
+                )
+                checkpoints.append(cp_final)
+                with checkpoints_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(cp_final) + "\n")
 
         st_stop = svc.stop_live_capture()
         post_stop_state = st_stop.capture_state
@@ -317,6 +387,10 @@ def run_extended_session(
         "post_stop_capture_state": post_stop_state,
         "shutdown_ms": round(shutdown_ms, 2),
         "threads_after_shutdown": [t.name for t in threading.enumerate()],
+        "power_preflight": power_preflight,
+        "power_postrun": get_power_status(),
+        "ac_offline_intervals": ac_offline_intervals,
+        "keep_awake_active": keep_awake_active,
         "degraded_intervals": degraded_intervals,
         "capture_errors_seen": capture_errors_seen,
         "checkpoint_count": len(checkpoints),
@@ -344,6 +418,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-incidents", type=int, default=2000, help="SQLite incident active row cap before archival.")
     parser.add_argument("--retention-days", type=float, default=None, help="Optional retention window in days.")
     parser.add_argument("--no-restart-check", action="store_true", help="Skip automatic DB reload check after shutdown.")
+    parser.add_argument("--require-ac", action="store_true", help="Abort cleanly if host AC power is offline before capture.")
+    parser.add_argument("--no-keep-awake", action="store_true", help="Do not call Win32 SetThreadExecutionState keep-awake guard.")
     return parser.parse_args(argv)
 
 
@@ -359,6 +435,8 @@ def main(argv: list[str] | None = None) -> int:
         max_incidents=int(args.max_incidents),
         retention_days=args.retention_days,
         verify_restart=not bool(args.no_restart_check),
+        require_ac=bool(args.require_ac),
+        keep_awake=not bool(args.no_keep_awake),
     )
     print(json.dumps(summary, indent=2))
     return 0
