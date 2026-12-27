@@ -88,6 +88,9 @@ class AlertDeduplicator:
         dedup_window_seconds: float = 120.0,
         max_incidents: int = 1000,
         incident_db_path: str | Path | None = None,
+        incident_archive_dir: str | Path | None = None,
+        incident_retention_days: float | None = None,
+        auto_archive_on_overflow: bool = True,
     ) -> None:
         if dedup_window_seconds < 0.0:
             raise ValueError("dedup_window_seconds must be >= 0.0.")
@@ -100,7 +103,14 @@ class AlertDeduplicator:
         self._seq: int = 0
         self._deduplicated_count: int = 0
         self._store: SQLiteIncidentStore | None = (
-            SQLiteIncidentStore(db_path=incident_db_path) if incident_db_path is not None else None
+            SQLiteIncidentStore(
+                db_path=incident_db_path,
+                archive_dir=incident_archive_dir,
+                retention_days=incident_retention_days,
+                auto_archive_on_overflow=auto_archive_on_overflow,
+            )
+            if incident_db_path is not None
+            else None
         )
         if self._store is not None:
             for rec in self._store.load_recent(limit=self.max_incidents):
@@ -212,6 +222,9 @@ class NetSentinelPipeline:
         dedup_window_seconds: float = 120.0,
         max_incidents: int = 1000,
         incident_db_path: str | Path | None = None,
+        incident_archive_dir: str | Path | None = None,
+        incident_retention_days: float | None = None,
+        auto_archive_on_overflow: bool = True,
         max_activity_events: int = 500,
         max_pending_batches: int = 32,
         explain_mode: str = "flagged_only",
@@ -224,6 +237,9 @@ class NetSentinelPipeline:
             dedup_window_seconds=dedup_window_seconds,
             max_incidents=max_incidents,
             incident_db_path=incident_db_path,
+            incident_archive_dir=incident_archive_dir,
+            incident_retention_days=incident_retention_days,
+            auto_archive_on_overflow=auto_archive_on_overflow,
         )
 
         self._model_load_error: str | None = None

@@ -267,6 +267,75 @@ class LocalBaselineTracker:
         with self._lock:
             self._conn.close()
 
+    def verify_integrity(self) -> dict[str, Any]:
+        """Run non-destructive SQLite ``PRAGMA quick_check`` on the baseline database."""
+        with self._lock:
+            try:
+                chk = self._conn.execute("PRAGMA quick_check").fetchone()
+                return {
+                    "ok": bool(chk and str(chk[0]).lower() == "ok"),
+                    "quick_check": str(chk[0]) if chk else None,
+                    "db_path": str(self.db_path),
+                }
+            except (sqlite3.Error, OSError) as exc:
+                return {"ok": False, "quick_check": None, "db_path": str(self.db_path), "error": str(exc)}
+
+    def backup_database(self, dest_path: str | Path) -> dict[str, Any]:
+        """Create a consistent online backup of the baseline SQLite database."""
+        dst = Path(dest_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            try:
+                dst_conn = sqlite3.connect(str(dst))
+                try:
+                    self._conn.backup(dst_conn)
+                    dst_conn.commit()
+                    chk = dst_conn.execute("PRAGMA quick_check").fetchone()
+                finally:
+                    dst_conn.close()
+                return {
+                    "ok": bool(chk and str(chk[0]).lower() == "ok"),
+                    "dest_path": str(dst),
+                    "bytes": dst.stat().st_size if dst.exists() else 0,
+                    "quick_check": str(chk[0]) if chk else None,
+                }
+            except (sqlite3.Error, OSError) as exc:
+                return {"ok": False, "dest_path": str(dst), "error": str(exc)}
+
+    def get_db_metrics(self) -> dict[str, Any]:
+        """Return SQLite file sizes and bounded baseline table row counts."""
+        is_mem = str(self.db_path) == ":memory:"
+        db_b = self.db_path.stat().st_size if (not is_mem and self.db_path.exists()) else 0
+        wal_p = Path(f"{self.db_path}-wal")
+        shm_p = Path(f"{self.db_path}-shm")
+        wal_b = wal_p.stat().st_size if (not is_mem and wal_p.exists()) else 0
+        shm_b = shm_p.stat().st_size if (not is_mem and shm_p.exists()) else 0
+        with self._lock:
+            try:
+                scopes = int(self._conn.execute("SELECT COUNT(*) FROM baseline_scopes").fetchone()[0])
+                ready = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM baseline_scopes WHERE observed_flows >= ?",
+                        (self.min_warmup_flows,),
+                    ).fetchone()[0]
+                )
+                warmup = int(self._conn.execute("SELECT COUNT(*) FROM device_warmup_samples").fetchone()[0])
+                anoms = int(self._conn.execute("SELECT COUNT(*) FROM device_anomaly_events").fetchone()[0])
+                return {
+                    "db_path": str(self.db_path),
+                    "db_bytes": db_b,
+                    "wal_bytes": wal_b,
+                    "shm_bytes": shm_b,
+                    "total_sqlite_bytes": db_b + wal_b + shm_b,
+                    "tracked_scopes": scopes,
+                    "ready_baselines": ready,
+                    "warmup_sample_rows": warmup,
+                    "anomaly_event_rows": anoms,
+                    "max_tracked_scopes": self.max_tracked_scopes,
+                }
+            except (sqlite3.Error, OSError) as exc:
+                return {"db_path": str(self.db_path), "db_bytes": db_b, "error": str(exc)}
+
     def _get_scope_state_locked(
         self, host_scope: str
     ) -> tuple[datetime | None, datetime | None, int, dict[int, tuple[int, float, float, float, float]]]:

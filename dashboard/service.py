@@ -364,12 +364,14 @@ def filter_incidents(
     *,
     status: str = "ALL",
     severity: str = "ALL",
+    verdict: str = "ALL",
+    detection_origin: str = "ALL",
     device: str = "ALL",
     search: str = "",
     start_utc: datetime | None = None,
     end_utc: datetime | None = None,
 ) -> list[IncidentHistoryRecord]:
-    """Filter IncidentHistoryRecord entries."""
+    """Filter IncidentHistoryRecord entries across status, severity, verdict, origin, device, and search."""
     q = search.strip().lower()
     filtered: list[IncidentHistoryRecord] = []
     for inc in incidents:
@@ -378,22 +380,34 @@ def filter_incidents(
             continue
         if severity != "ALL" and alert.severity.value != severity:
             continue
+        if verdict != "ALL" and alert.verdict.value != verdict:
+            continue
+        origin = alert.decision_breakdown.detection_origin or "unknown"
+        if detection_origin != "ALL" and origin != detection_origin:
+            continue
         dev_label = alert.device_id or alert.host_scope
         if device != "ALL" and dev_label != device and alert.host_scope != device:
             continue
         if not _in_time_range(inc.last_seen_utc, start_utc, end_utc):
             continue
         if q:
+            bundle_ver = str((alert.supervised_evidence or {}).get("bundle_version") or "")
+            gates = " ".join(alert.decision_breakdown.triggered_gates or ())
             haystack = " ".join(
                 [
                     inc.incident_id,
                     inc.incident_key,
                     alert.src_ip,
                     alert.dst_ip,
+                    str(alert.dst_port),
+                    alert.protocol,
                     alert.host_scope,
                     alert.device_id or "",
                     alert.predicted_class or "",
                     alert.verdict.value,
+                    origin,
+                    bundle_ver,
+                    gates,
                 ]
             ).lower()
             if q not in haystack:
@@ -415,6 +429,9 @@ class DashboardDataService:
         platform_adapter: PlatformAdapter | None = None,
         baseline_db_path: str | Path | None = None,
         incident_db_path: str | Path | None = None,
+        incident_archive_dir: str | Path | None = None,
+        incident_retention_days: float | None = None,
+        max_incidents: int | None = None,
         models_root: str | Path | None = None,
         model_profile: str | None = None,
         interface: str | None = None,
@@ -429,6 +446,9 @@ class DashboardDataService:
         self._platform_adapter = platform_adapter or PlatformAdapter()
         env_base_db = os.environ.get("NETSENTINEL_BASELINE_DB")
         env_inc_db = os.environ.get("NETSENTINEL_INCIDENT_DB")
+        env_archive_dir = os.environ.get("NETSENTINEL_INCIDENT_ARCHIVE_DIR")
+        env_ret_days = os.environ.get("NETSENTINEL_RETENTION_DAYS")
+        env_max_inc = os.environ.get("NETSENTINEL_MAX_INCIDENTS")
         env_models_root = os.environ.get("NETSENTINEL_MODELS_ROOT")
         env_profile = os.environ.get("NETSENTINEL_MODEL_PROFILE")
         env_iface = os.environ.get("NETSENTINEL_INTERFACE")
@@ -443,6 +463,20 @@ class DashboardDataService:
             if incident_db_path is not None
             else (Path(env_inc_db) if env_inc_db else (Path("data") / "netsentinel_live_incidents.db"))
         )
+        raw_arch = str(incident_archive_dir) if incident_archive_dir is not None else (env_archive_dir or "")
+        self._incident_archive_dir: Path | None = Path(raw_arch.strip()) if raw_arch.strip() else None
+        if incident_retention_days is not None:
+            self._incident_retention_days: float | None = float(incident_retention_days)
+        elif env_ret_days and env_ret_days.strip():
+            self._incident_retention_days = float(env_ret_days.strip())
+        else:
+            self._incident_retention_days = None
+        if max_incidents is not None:
+            self._max_incidents = max(1, int(max_incidents))
+        elif env_max_inc and env_max_inc.strip():
+            self._max_incidents = max(1, int(env_max_inc.strip()))
+        else:
+            self._max_incidents = 1000
         raw_root = str(models_root) if models_root is not None else (env_models_root or "")
         self._models_root: str | None = raw_root.strip() or None
         raw_prof = model_profile if model_profile is not None else env_profile
@@ -665,7 +699,10 @@ class DashboardDataService:
                     model_bundle_dir=bundle_dir,
                     model_search_roots=search_roots,
                     auto_discover_models=auto_disc,
+                    max_incidents=self._max_incidents,
                     incident_db_path=self._incident_db_path,
+                    incident_archive_dir=self._incident_archive_dir,
+                    incident_retention_days=self._incident_retention_days,
                     dashboard_consumers=[self._consumer],
                 )
             self._pipeline = pipe

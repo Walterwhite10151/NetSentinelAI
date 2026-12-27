@@ -1,8 +1,9 @@
 """User-ready local startup launcher and preflight validator for NetSentinel AI 2.0.
 
 Usage examples (Windows / Linux / macOS, zero hardcoded local paths):
-    python scripts/start_netsentinel.py --check-only --mode live --models-root <path-to-models>
+    python scripts/start_netsentinel.py --check-only --mode live --interface "Wi-Fi" --models-root <path-to-models>
     python scripts/start_netsentinel.py --mode live --interface "Wi-Fi" --models-root <path> --model-profile candidate_004_cse2018_l3_dos
+    python scripts/start_netsentinel.py --mode live --model-profile baseline-only
     python scripts/start_netsentinel.py --mode demo
 """
 
@@ -10,6 +11,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
+import signal
+import socket
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +25,84 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 
+def check_port_available(port: int) -> tuple[bool, str | None]:
+    """Return ``(is_free, reason)`` checking both IPv4 and IPv6 loopback sockets."""
+    if port < 1 or port > 65535:
+        return False, f"Invalid port number {port}; must be in range 1..65535."
+
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.5)
+                if probe.connect_ex((host, int(port))) == 0:
+                    return False, f"Port {port} is already accepting connections on {host}."
+        except OSError:
+            pass
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", int(port)))
+    except OSError as exc:
+        return False, f"Port {port} could not be bound on 127.0.0.1: {exc}"
+    return True, None
+
+
+def _check_sqlite_target(db_path_str: str, label: str) -> tuple[bool, str | None, dict[str, Any]]:
+    """Verify parent directory is writable and existing SQLite DB passes PRAGMA quick_check."""
+    p = Path(db_path_str)
+    meta: dict[str, Any] = {"path": str(p), "exists": p.exists(), "bytes": p.stat().st_size if p.exists() else 0}
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        probe = p.parent / ".netsentinel_write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+    except Exception as exc:
+        return False, f"{label} directory is not writable ({p.parent}): {exc}", meta
+
+    if p.exists():
+        try:
+            conn = sqlite3.connect(f"file:{p.resolve().as_posix()}?mode=ro", uri=True)
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+                ok = bool(row and str(row[0]).lower() == "ok")
+                meta["quick_check"] = str(row[0]) if row else None
+                if not ok:
+                    return False, f"{label} SQLite integrity check failed ({p}): {row}", meta
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError) as exc:
+            meta["quick_check"] = f"ERROR: {exc}"
+            return False, f"{label} database unavailable/corrupted ({p}): {exc}", meta
+    else:
+        meta["quick_check"] = "new_db_will_initialize"
+    return True, None, meta
+
+
+def _probe_capture_privilege(interface_name: str) -> tuple[bool, str | None]:
+    """Open and immediately close a passive capture handle via ScapyCaptureBackend to verify permissions."""
+    from agent.platform_adapter import ScapyCaptureBackend
+
+    backend = ScapyCaptureBackend()
+    try:
+        backend.start(interface=interface_name, on_packet=lambda _pkt: None)
+        return True, None
+    except Exception as exc:
+        detail = str(exc)
+        hint = (
+            "Run from an Administrator shell or configure Npcap to allow non-admin packet capture; "
+            "or use '--mode demo' for synthetic fixtures (LIVE mode never falls back to DEMO)."
+        )
+        return (
+            False,
+            f"Missing raw capture privileges on interface {interface_name!r}: {detail}. {hint}",
+        )
+    finally:
+        try:
+            backend.stop()
+        except Exception:
+            pass
+
+
 def run_preflight_checks(
     *,
     mode: str,
@@ -28,22 +111,35 @@ def run_preflight_checks(
     model_profile: str | None,
     baseline_db: str,
     incident_db: str,
+    port: int | None = None,
+    check_capture_privileges: bool = False,
 ) -> dict[str, Any]:
-    """Validate dependencies, capture backend/interfaces, model bundles, and SQLite write paths."""
+    """Validate runtime, dependencies, capture backend/privileges, models, DBs, and port."""
+    mode_norm = mode.strip().upper()
     report: dict[str, Any] = {
-        "mode": mode,
+        "mode": mode_norm,
+        "python_version": platform.python_version(),
+        "venv_active": sys.prefix != getattr(sys, "base_prefix", sys.prefix),
+        "os": platform.platform(),
         "dependencies_ok": False,
         "interfaces": [],
         "selected_interface_found": None,
+        "capture_privileges_ok": None,
         "model_profiles": [],
         "selected_bundle_valid": None,
         "baseline_db_writable": False,
         "incident_db_writable": False,
+        "db_diagnostics": {},
+        "port_available": None,
         "warnings": [],
         "errors": [],
     }
 
-    required_mods = ("numpy", "pandas", "sklearn", "xgboost", "pydantic", "joblib", "streamlit", "scapy")
+    if sys.version_info < (3, 11):
+        report["errors"].append(f"Python 3.11+ required; running {platform.python_version()}.")
+        return report
+
+    required_mods = ("numpy", "pandas", "sklearn", "xgboost", "pydantic", "joblib", "streamlit", "scapy", "shap")
     missing_mods = []
     for mod in required_mods:
         try:
@@ -55,35 +151,50 @@ def run_preflight_checks(
         return report
     report["dependencies_ok"] = True
 
+    if port is not None:
+        port_ok, port_err = check_port_available(int(port))
+        report["port_available"] = port_ok
+        if not port_ok and port_err:
+            report["errors"].append(f"{port_err} Choose '--port <free_port>' or stop the existing dashboard process.")
+
     from agent.platform_adapter import PlatformAdapter
     from dashboard.models import DashboardMode
     from dashboard.service import DashboardDataService
+    from detection.model_manager import ModelManager
 
     pa = PlatformAdapter()
+    ifaces = []
     try:
         ifaces = pa.list_interfaces()
         report["interfaces"] = [i.name for i in ifaces]
         if interface:
-            found = any(i.name.lower() == interface.strip().lower() for i in ifaces)
+            matched_iface = next((i for i in ifaces if i.name.lower() == interface.strip().lower()), None)
+            found = matched_iface is not None
             report["selected_interface_found"] = found
             if not found:
                 report["errors"].append(
                     f"Requested interface {interface!r} not found. Discovered interfaces: {report['interfaces']}"
                 )
+            elif check_capture_privileges and mode_norm == "LIVE":
+                priv_ok, priv_err = _probe_capture_privilege(matched_iface.name)
+                report["capture_privileges_ok"] = priv_ok
+                if not priv_ok and priv_err:
+                    report["errors"].append(priv_err)
     except Exception as exc:
-        report["warnings"].append(f"Interface discovery warning: {exc}")
+        if mode_norm == "LIVE":
+            report["errors"].append(f"Capture interface discovery failed: {exc}")
+        else:
+            report["warnings"].append(f"Interface discovery warning: {exc}")
 
-    for db_key, db_val in (("baseline_db_writable", baseline_db), ("incident_db_writable", incident_db)):
-        try:
-            p = Path(db_val)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            # Check non-destructive directory write access cleanly
-            probe = p.parent / ".netsentinel_write_probe"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink(missing_ok=True)
-            report[db_key] = True
-        except Exception as exc:
-            report["errors"].append(f"Database directory not writable for {db_val}: {exc}")
+    for db_key, label, db_val in (
+        ("baseline_db_writable", "Baseline DB", baseline_db),
+        ("incident_db_writable", "Incident DB", incident_db),
+    ):
+        db_ok, db_err, db_meta = _check_sqlite_target(db_val, label)
+        report[db_key] = db_ok
+        report["db_diagnostics"][label] = db_meta
+        if not db_ok and db_err:
+            report["errors"].append(db_err)
 
     svc = DashboardDataService(
         mode=DashboardMode.DEMO,
@@ -94,13 +205,17 @@ def run_preflight_checks(
         interface=interface,
         auto_start_capture=False,
     )
-    profiles = svc.list_available_model_profiles()
+    try:
+        profiles = svc.list_available_model_profiles()
+    finally:
+        svc.shutdown()
     report["model_profiles"] = [
         {
             "profile_id": p.profile_id,
             "mode_kind": p.mode_kind,
             "bundle_version": p.bundle_version,
             "schema_compatible": p.schema_compatible,
+            "policy_version": p.policy_version,
             "error": p.error,
         }
         for p in profiles
@@ -116,8 +231,6 @@ def run_preflight_checks(
                     f"Selected model profile {model_profile!r} is incompatible: {matched.error}"
                 )
         elif prof_path.exists():
-            from detection.model_manager import ModelManager
-
             info = ModelManager.inspect_bundle_manifest(prof_path)
             report["selected_bundle_valid"] = bool(info.get("compatible"))
             if not info.get("compatible"):
@@ -154,9 +267,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--baseline-db", default="data/netsentinel_live_baseline.db", help="SQLite baseline DB path.")
     parser.add_argument("--incident-db", default="data/netsentinel_live_incidents.db", help="SQLite persistent incident DB path.")
+    parser.add_argument("--archive-dir", default=None, help="Directory for append-only archived incident JSONL files.")
+    parser.add_argument("--retention-days", type=float, default=None, help="Explicit incident retention window in days (optional).")
+    parser.add_argument("--max-incidents", type=int, default=1000, help="Active SQLite incident table capacity before archival (default: 1000).")
     parser.add_argument("--port", type=int, default=8501, help="Streamlit server port (default: 8501).")
     parser.add_argument("--auto-capture", action="store_true", help="Automatically start passive capture on launch in LIVE mode.")
-    parser.add_argument("--check-only", action="store_true", help="Validate configuration, models, interfaces, and exit without starting UI.")
+    parser.add_argument("--check-only", action="store_true", help="Validate configuration, models, interfaces, DBs, and port, then exit.")
+    parser.add_argument(
+        "--probe-privileges",
+        action="store_true",
+        help="Verify OS raw packet capture permissions on the selected LIVE interface during preflight.",
+    )
     return parser.parse_args(argv)
 
 
@@ -171,18 +292,30 @@ def main(argv: list[str] | None = None) -> int:
         model_profile=args.model_profile,
         baseline_db=args.baseline_db,
         incident_db=args.incident_db,
+        port=None if args.check_only else args.port,
+        check_capture_privileges=bool(args.probe_privileges or (not args.check_only and args.auto_capture)),
     )
 
     print("=== NetSentinel AI 2.0 Startup Preflight ===")
-    print(f"Mode: {mode_upper} | Interfaces discovered: {len(report['interfaces'])}")
+    print(
+        f"OS: {report['os']} | Python: {report['python_version']} "
+        f"(venv={'yes' if report['venv_active'] else 'no'}) | Passive-Only: YES"
+    )
+    print(
+        f"Mode: {mode_upper} | Interfaces discovered: {len(report['interfaces'])} | "
+        f"Interface: {args.interface or 'auto'} | Profile: {args.model_profile or 'auto'}"
+    )
     if report["interfaces"]:
         print("Available NICs:", ", ".join(report["interfaces"]))
+    for label, dmeta in report["db_diagnostics"].items():
+        print(f"{label}: {dmeta['path']} (bytes={dmeta['bytes']}, integrity={dmeta.get('quick_check')})")
     for w in report["warnings"]:
         print(f"WARNING: {w}")
     for e in report["errors"]:
         print(f"ERROR: {e}", file=sys.stderr)
 
     if report["errors"]:
+        print("Preflight FAILED. Aborting startup without fallback.", file=sys.stderr)
         return 1
     if args.check_only:
         print("Preflight validation PASSED.")
@@ -193,6 +326,11 @@ def main(argv: list[str] | None = None) -> int:
     env["NETSENTINEL_AUTO_CAPTURE"] = "1" if args.auto_capture else "0"
     env["NETSENTINEL_BASELINE_DB"] = args.baseline_db
     env["NETSENTINEL_INCIDENT_DB"] = args.incident_db
+    env["NETSENTINEL_MAX_INCIDENTS"] = str(max(1, int(args.max_incidents)))
+    if args.archive_dir:
+        env["NETSENTINEL_INCIDENT_ARCHIVE_DIR"] = args.archive_dir
+    if args.retention_days is not None:
+        env["NETSENTINEL_RETENTION_DAYS"] = str(float(args.retention_days))
     if args.interface:
         env["NETSENTINEL_INTERFACE"] = args.interface
     if args.models_root:
@@ -211,7 +349,31 @@ def main(argv: list[str] | None = None) -> int:
         str(args.port),
     ]
     print(f"Starting Streamlit SOC Dashboard on port {args.port} (Passive-Only)...")
-    return subprocess.call(cmd, cwd=str(ROOT_DIR), env=env)
+    proc = subprocess.Popen(cmd, cwd=str(ROOT_DIR), env=env)
+
+    def _graceful_stop(_signum: int, _frame: Any) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM) if hasattr(signal, "SIGTERM") else None
+    try:
+        signal.signal(signal.SIGINT, _graceful_stop)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _graceful_stop)
+        return int(proc.wait())
+    except KeyboardInterrupt:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        return 0
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        if prev_term is not None and hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 if __name__ == "__main__":
