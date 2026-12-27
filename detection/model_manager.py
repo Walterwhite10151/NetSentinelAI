@@ -1054,6 +1054,8 @@ class ModelManager:
         provenance["all_supervised_calibrated"] = len(uncalibrated_slots) == 0
         if uncalibrated_slots:
             provenance["uncalibrated_slots"] = uncalibrated_slots
+        else:
+            provenance.pop("uncalibrated_slots", None)
 
         return cls(
             bundle_version=str(manifest["bundle_version"]),

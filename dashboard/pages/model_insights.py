@@ -84,13 +84,58 @@ def render_model_insights_page(
     with col_left:
         st.markdown("#### Calibration Status")
         if ev.calibration_status:
-            st.json(ev.calibration_status)
+            cal_rows = []
+            for slot_name, slot_info in ev.calibration_status.items():
+                if isinstance(slot_info, dict):
+                    cal_rows.append(
+                        {
+                            "Estimator": slot_name,
+                            "Calibrated": bool(slot_info.get("calibrated", False)),
+                            "Method": str(slot_info.get("method", "unknown")),
+                            "Fallback": bool(slot_info.get("fallback_used", False)),
+                        }
+                    )
+            if cal_rows:
+                st.dataframe(pd.DataFrame(cal_rows), width="stretch", hide_index=True)
+            with st.expander("Raw Calibration Metadata JSON", expanded=False):
+                st.json(ev.calibration_status)
         else:
             st.caption("No calibration metadata recorded (ML unavailable).")
 
         st.markdown("#### Training Provenance")
         if ev.training_provenance:
-            st.json(ev.training_provenance)
+            tp = ev.training_provenance
+            tm = tp.get("trained_metadata") if isinstance(tp.get("trained_metadata"), dict) else {}
+            prov_summary = {
+                "Dataset Source": tp.get("dataset_source", tm.get("dataset_source", "unknown")),
+                "Byte Semantics": tp.get("byte_semantics", tm.get("byte_semantics", "unknown")),
+                "Feature Count": tp.get("feature_count", 28),
+                "All Supervised Calibrated": tp.get("all_supervised_calibrated", "unknown"),
+                "Uncalibrated Slots": ", ".join(tp.get("uncalibrated_slots", []) or []) or "none",
+                "Generated UTC": tp.get("manifest_created_at_utc") or tp.get("generated_at_utc", "unknown"),
+            }
+            if "training_time_seconds" in tm:
+                prov_summary["Training Time (s)"] = tm["training_time_seconds"]
+            if "peak_python_memory_mb" in tm:
+                prov_summary["Peak Train Python RAM (MB)"] = tm["peak_python_memory_mb"]
+            st.dataframe(
+                pd.DataFrame(
+                    [{"Field": k, "Value": str(v)} for k, v in prov_summary.items()]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+            # Keep raw JSON collapsed and trim redundant massive reliability arrays (>10 KB)
+            compact_tp = {
+                k: (
+                    f"<omitted oversized nested payload ({len(str(v))} chars); see bundle manifest.json>"
+                    if k in ("calibration_results", "trained_metadata") and len(str(v)) > 4096
+                    else v
+                )
+                for k, v in tp.items()
+            }
+            with st.expander("Raw Training Provenance JSON", expanded=False):
+                st.json(compact_tp)
         else:
             st.caption("No training provenance recorded.")
 
@@ -101,7 +146,8 @@ def render_model_insights_page(
 
         st.markdown("#### Known Dataset Limitations")
         if ev.known_limitations:
-            st.json(ev.known_limitations)
+            with st.expander("Inspect Dataset Limitations Metadata", expanded=True):
+                st.json(ev.known_limitations)
         else:
             st.caption("No dataset limitation metadata available.")
 
@@ -109,7 +155,7 @@ def render_model_insights_page(
     st.markdown("#### Recorded Validation Metrics (Bundle Provenance)")
     if ev.validation_metrics:
         rows = [m.model_dump() for m in ev.validation_metrics.values()]
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
     else:
         st.info("No held-out validation metrics present in this bundle/fixture (not fabricated).")
 
