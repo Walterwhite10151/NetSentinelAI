@@ -230,7 +230,8 @@ def test_gradual_legitimate_drift_vs_malicious_exclusion(tmp_path: Path):
 def test_persistence_bounded_memory_missing_identity_dhcp_rebind_and_reset(tmp_path: Path):
     """Scenarios 8, 9, 10, 11 & 12: Persistence, bounded scopes, missing identity, DHCP IP change, and reset."""
     db_path = tmp_path / "bounded.db"
-    t0 = datetime(2026, 12, 20, 16, 0, 0, tzinfo=timezone.utc)
+    # Anchor relative to current UTC time so default-timestamped FlowMetadata checks never expire across calendar dates.
+    t0 = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
     base = _make_profile_vector(
         duration_ms=150.0, fwd_pkts=4.0, bwd_pkts=4.0, fwd_bytes=400.0, bwd_bytes=600.0,
         dst_port_bucket=0.0, is_tcp=1.0, is_udp=0.0, unique_ports=1.0,

@@ -1,0 +1,48 @@
+{
+  "product": "NetSentinel AI 2.0",
+  "version": "2.0.0",
+  "passive_only": true,
+  "schema_version": "2.0.0",
+  "byte_semantics": "l3_ip_total",
+  "deployment": {
+    "default_mode": "endpoint",
+    "supported_modes": ["endpoint", "network_sensor"],
+    "capture_topology": "local_nic",
+    "supported_topologies": ["local_nic", "span_mirror", "network_tap"],
+    "promiscuous_endpoint_default": false,
+    "promiscuous_sensor_default": true
+  },
+  "model_selection": {
+    "policy_version": "2.0.0-adaptive-policy-1",
+    "selection_mode": "adaptive",
+    "models_root_env": "NETSENTINEL_MODELS_ROOT",
+    "default_search_roots": ["models/v2", "models"],
+    "require_schema_compatibility": true,
+    "require_l3_byte_parity": true,
+    "require_all_supervised_calibrated": true,
+    "require_validation_provenance": true,
+    "min_available_ram_for_ml_mb": 256.0,
+    "max_bundle_ram_mb": 1500.0,
+    "sticky_within_session": true,
+    "unverified_classes": ["PORT_SCAN"]
+  },
+  "detection": {
+    "ood_override_min_binary_prob": 0.7,
+    "uncalibrated_estimator_guard": true,
+    "max_pending_batches": 32,
+    "explain_mode": "flagged_only",
+    "session_context_ttl_seconds": 60.0
+  },
+  "storage": {
+    "baseline_db": "data/netsentinel_live_baseline.db",
+    "incident_db": "data/netsentinel_live_incidents.db",
+    "max_incidents": 1000,
+    "auto_archive_on_overflow": true
+  },
+  "dashboard": {
+    "default_mode": "LIVE",
+    "port": 8501,
+    "activity_limit": 250,
+    "incident_limit": 250
+  }
+}

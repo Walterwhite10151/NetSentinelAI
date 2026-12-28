@@ -67,10 +67,17 @@ def _inspect_calibration_status(model: Any) -> dict[str, Any]:
     """Return runtime calibration metadata without concealing uncalibrated fallbacks."""
     extra = getattr(model, "netsentinel_calibration_info_", None)
     if isinstance(model, CalibratedClassifierCV):
+        raw_cv = getattr(model, "cv", None)
+        cv_val = (
+            int(getattr(raw_cv, "n_splits"))
+            if hasattr(raw_cv, "n_splits")
+            else (raw_cv if (raw_cv is None or isinstance(raw_cv, (int, str, bool))) else str(raw_cv))
+        )
         info: dict[str, Any] = {
             "calibrated": True,
             "method": getattr(model, "method", "unknown"),
-            "cv": getattr(model, "cv", None),
+            "cv": cv_val,
+            "cv_shuffled": bool(getattr(raw_cv, "shuffle", False)),
             "n_calibrated_folds": len(getattr(model, "calibrated_classifiers_", [])),
         }
         if isinstance(extra, dict):
@@ -568,6 +575,7 @@ class ModelManager:
             known_limitations=dict(self.known_limitations),
             validation_metrics=dict(self.validation_metrics),
             decision_policy=self.decision_policy.model_dump(),
+            selection_decision=getattr(self, "selection_decision", None),
         )
 
     def load_preprocessor(self) -> Any | None:

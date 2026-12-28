@@ -207,6 +207,8 @@ class DecisionPolicy(BaseModel):
 
     # Guard against falsely trusting supervised consensus on extreme OOD inputs
     extreme_ood_override_threshold: float = Field(8.0, gt=0.0)
+    ood_override_min_binary_prob: float = Field(0.70, ge=0.0, le=1.0)
+    uncalibrated_estimator_guard: bool = True
 
     @model_validator(mode="after")
     def _validate_policy(self) -> "DecisionPolicy":
@@ -294,6 +296,10 @@ class DecisionBreakdown(BaseModel):
     session_context_status: str | None = None
     parent_session_flow_id: str | None = None
     correlated_incident_key: str | None = None
+    selected_model_id: str | None = None
+    selected_model_version: str | None = None
+    selection_mode: str | None = None
+    investigation_guidance: list[str] = Field(default_factory=list)
 
 
 class FeatureContribution(BaseModel):
@@ -377,6 +383,7 @@ class ModelBundleMetadata(BaseModel):
     known_limitations: dict[str, Any] = Field(default_factory=dict)
     validation_metrics: dict[str, ModelValidationMetrics] = Field(default_factory=dict)
     decision_policy: dict[str, Any] = Field(default_factory=dict)
+    selection_decision: dict[str, Any] | None = None
 
 
 class NetworkActivityEvent(BaseModel):
@@ -474,6 +481,7 @@ class ModelPredictionEvidence(BaseModel):
     known_limitations: dict[str, Any] = Field(default_factory=dict)
     validation_metrics: dict[str, ModelValidationMetrics] = Field(default_factory=dict)
     decision_policy: dict[str, Any] = Field(default_factory=dict)
+    selection_decision: dict[str, Any] | None = None
     model_outputs: ModelOutputsSummary | None = None
 
 

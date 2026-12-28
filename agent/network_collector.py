@@ -8,7 +8,7 @@ import queue
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 from detection.contracts import RawNetworkFlow
 
@@ -44,6 +44,8 @@ class CollectorConfig:
     close_on_tcp_rst: bool = True
     close_on_single_fin: bool = False
     promiscuous: bool = False
+    deployment_mode: Literal["endpoint", "network_sensor"] = "endpoint"
+    capture_topology: Literal["local_nic", "span_mirror", "network_tap"] = "local_nic"
     flush_on_stop: bool = True
     expiration_poll_interval_sec: float = 0.25
     device_id: str | None = None
@@ -51,6 +53,10 @@ class CollectorConfig:
     device_mac_map: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.deployment_mode not in ("endpoint", "network_sensor"):
+            raise ValueError("deployment_mode must be 'endpoint' or 'network_sensor'.")
+        if self.capture_topology not in ("local_nic", "span_mirror", "network_tap"):
+            raise ValueError("capture_topology must be 'local_nic', 'span_mirror', or 'network_tap'.")
         if self.packet_queue_size < 1:
             raise ValueError("packet_queue_size must be >= 1.")
         if self.flow_queue_size < 1:
@@ -102,6 +108,11 @@ class CollectorMetrics:
     packet_queue_high_water: int = 0
     flow_queue_high_water: int = 0
     flows_capacity_evicted: int = 0
+    rsc_coalesced_packets: int = 0
+    rsc_coalescing_detected: bool = False
+    deployment_mode: str = "endpoint"
+    capture_topology: str = "local_nic"
+    promiscuous: bool = False
 
 
 class NetworkCollector:
@@ -158,6 +169,7 @@ class NetworkCollector:
         self._flows_dropped_queue_full = 0
         self._packet_queue_high_water = 0
         self._flow_queue_high_water = 0
+        self._rsc_coalesced_packets = 0
         self._capture_errors = 0
         self._last_error: str | None = None
 
@@ -283,8 +295,16 @@ class NetworkCollector:
 
         with self._state_lock:
             self._packets_captured += 1
+            if packet.ip_len > 1514 and not self._is_loopback_iface():
+                self._rsc_coalesced_packets += 1
         self._process_packet_sync(packet)
         return True
+
+    def _is_loopback_iface(self) -> bool:
+        if self._resolved_interface is not None:
+            return bool(self._resolved_interface.is_loopback)
+        iface = (self.config.interface or "").lower()
+        return iface == "lo" or "loopback" in iface
 
     def flush_expired(self, now: float | None = None, enqueue: bool = True) -> list[RawNetworkFlow]:
         """Expire timed-out flows and optionally push them onto the output flow queue."""
@@ -399,6 +419,11 @@ class NetworkCollector:
                 packet_queue_high_water=self._packet_queue_high_water,
                 flow_queue_high_water=self._flow_queue_high_water,
                 flows_capacity_evicted=cap_evicted,
+                rsc_coalesced_packets=self._rsc_coalesced_packets,
+                rsc_coalescing_detected=self._rsc_coalesced_packets > 0,
+                deployment_mode=self.config.deployment_mode,
+                capture_topology=self.config.capture_topology,
+                promiscuous=bool(self.config.promiscuous),
             )
 
     def _resolve_target_interface(self) -> InterfaceInfo:
@@ -424,6 +449,8 @@ class NetworkCollector:
             qsize = self._packet_queue.qsize()
             with self._state_lock:
                 self._packets_captured += 1
+                if packet.ip_len > 1514 and not self._is_loopback_iface():
+                    self._rsc_coalesced_packets += 1
                 if qsize > self._packet_queue_high_water:
                     self._packet_queue_high_water = qsize
             return True

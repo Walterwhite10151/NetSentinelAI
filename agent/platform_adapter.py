@@ -6,11 +6,13 @@ and macOS (BPF/libpcap via Scapy) in strictly passive monitoring mode.
 
 from __future__ import annotations
 
+import ctypes.util
 import errno
 import inspect
 import ipaddress
 import logging
 import math
+import os
 import platform
 import re
 import shutil
@@ -20,9 +22,11 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Protocol, Sequence, runtime_checkable
 
 ProtocolName = Literal["TCP", "UDP", "ICMP", "OTHER"]
+DeploymentMode = Literal["endpoint", "network_sensor"]
 
 MAX_IP_PACKET_BYTES = 65_535
 
@@ -965,6 +969,85 @@ class PlatformAdapter:
             raise CaptureBackendError(f"Unsupported operating system: {platform.system()}")
         return ScapyCaptureBackend(os_name=self.os_name)
 
+    def check_capture_environment(
+        self,
+        *,
+        interface: str | None = None,
+        deployment_mode: DeploymentMode = "endpoint",
+        promiscuous: bool | None = None,
+    ) -> dict[str, Any]:
+        """Non-destructively inspect cross-platform capture dependencies, privileges, and visibility limits."""
+        os_name = self.os_name
+        eff_promisc = (deployment_mode == "network_sensor") if promiscuous is None else bool(promiscuous)
+        scapy_available = False
+        try:
+            __import__("scapy")
+            scapy_available = True
+        except ImportError:
+            scapy_available = False
+
+        lib_ok = False
+        priv_ok: bool | None = None
+        priv_detail = "unknown"
+
+        if os_name == "windows":
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            npcap_dll = Path(sys_root) / "System32" / "Npcap" / "wpcap.dll"
+            winpcap_dll = Path(sys_root) / "System32" / "wpcap.dll"
+            lib_ok = npcap_dll.is_file() or winpcap_dll.is_file()
+            try:
+                is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+            except Exception:
+                is_admin = False
+            priv_ok = True if is_admin else (True if lib_ok else None)
+            priv_detail = "administrator" if is_admin else ("standard_user_npcap_check_required" if lib_ok else "npcap_missing")
+        elif os_name == "linux":
+            lib_ok = ctypes.util.find_library("pcap") is not None
+            euid = getattr(os, "geteuid", lambda: 1)()
+            cap_eff = 0
+            try:
+                status_text = Path("/proc/self/status").read_text(encoding="utf-8", errors="ignore")
+                for line in status_text.splitlines():
+                    if line.startswith("CapEff:"):
+                        cap_eff = int(line.split(":", 1)[1].strip(), 16)
+                        break
+            except OSError:
+                cap_eff = 0
+            has_raw_cap = bool((cap_eff & (1 << 13)) or (cap_eff & (1 << 12)))
+            priv_ok = bool(euid == 0 or has_raw_cap)
+            priv_detail = "root" if euid == 0 else ("cap_net_raw" if has_raw_cap else "unprivileged")
+        elif os_name == "macos":
+            lib_ok = ctypes.util.find_library("pcap") is not None
+            bpf0 = Path("/dev/bpf0")
+            if bpf0.exists():
+                priv_ok = os.access(bpf0, os.R_OK)
+                priv_detail = "bpf_readable" if priv_ok else "bpf_permission_denied"
+            else:
+                euid = getattr(os, "geteuid", lambda: 1)()
+                priv_ok = euid == 0
+                priv_detail = "root" if euid == 0 else "bpf_device_unverified"
+
+        interfaces = [i.name for i in self.list_interfaces()]
+        visibility_note = (
+            "Network sensor mode (promiscuous capture): requires wired SPAN/mirror port or network TAP; "
+            "ordinary Wi-Fi client adapters only observe local host/broadcast frames."
+            if deployment_mode == "network_sensor"
+            else "Endpoint mode: captures passive traffic terminating at or originating from the host interface."
+        )
+        return {
+            "os_name": os_name,
+            "deployment_mode": deployment_mode,
+            "promiscuous": eff_promisc,
+            "scapy_available": scapy_available,
+            "pcap_driver_available": lib_ok,
+            "privilege_likely_sufficient": priv_ok,
+            "privilege_detail": priv_detail,
+            "discovered_interfaces": interfaces,
+            "selected_interface": interface,
+            "visibility_limitation": visibility_note,
+            "passive_only": True,
+        }
+
 
 __all__ = [
     "CaptureBackend",
@@ -972,6 +1055,7 @@ __all__ = [
     "CaptureDependencyError",
     "CaptureError",
     "CapturePermissionError",
+    "DeploymentMode",
     "InterfaceInfo",
     "InterfaceNotFoundError",
     "MAX_IP_PACKET_BYTES",

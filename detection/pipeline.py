@@ -42,6 +42,13 @@ from detection.model_manager import (
     ModelIntegrityError,
     ModelManager,
 )
+from detection.model_selection import (
+    AdaptiveModelSelector,
+    DeploymentMode,
+    ModelSelectionDecision,
+    ModelSelectionPolicy,
+    inspect_host_environment,
+)
 from detection.schema import (
     CANONICAL_BYTE_SEMANTICS,
     CANONICAL_SCHEMA_HASH,
@@ -250,6 +257,9 @@ class NetSentinelPipeline:
         max_activity_events: int = 500,
         max_pending_batches: int = 32,
         explain_mode: str = "flagged_only",
+        selection_policy: ModelSelectionPolicy | None = None,
+        deployment_mode: DeploymentMode = "endpoint",
+        capture_topology: str = "local_nic",
     ) -> None:
         self.collector = collector
         self.baseline_tracker = baseline_tracker
@@ -265,7 +275,17 @@ class NetSentinelPipeline:
         )
 
         self._model_load_error: str | None = None
+        self._deployment_mode: DeploymentMode = deployment_mode
+        self._capture_topology: str = str(capture_topology or "local_nic")
+        self._selection_decision: ModelSelectionDecision | None = None
         expected_bs = CANONICAL_BYTE_SEMANTICS if self.strict_feature_parity else None
+        host_env = inspect_host_environment(
+            deployment_mode=self._deployment_mode,
+            capture_topology=self._capture_topology,
+            capture_interface=getattr(getattr(collector, "config", None), "interface", None),
+        )
+        roots = tuple(model_search_roots) if model_search_roots is not None else ("models/v2", "models")
+
         if model_manager is not None:
             if self.strict_feature_parity:
                 verify_feature_definition_compatibility(
@@ -276,6 +296,20 @@ class NetSentinelPipeline:
                     strict=True,
                 )
             self.model_manager: ModelManager | None = model_manager
+            self._selection_decision = ModelSelectionDecision(
+                policy_version=(selection_policy.policy_version if selection_policy else "2.0.0-explicit-manager"),
+                selection_mode="manual_override",
+                selected_profile_id=Path(model_manager.bundle_dir).name if model_manager.bundle_dir else model_manager.bundle_version,
+                selected_bundle_dir=model_manager.bundle_dir,
+                selected_bundle_version=model_manager.bundle_version,
+                fallback_to_baseline_only=False,
+                environment=host_env,
+                reasons=[f"Caller injected pre-loaded ModelManager ({model_manager.bundle_version})."],
+            )
+            try:
+                setattr(self.model_manager, "selection_decision", self._selection_decision.model_dump(mode="json"))
+            except Exception:
+                pass
         elif model_bundle_dir is not None:
             try:
                 self.model_manager = ModelManager.load_bundle(
@@ -284,25 +318,66 @@ class NetSentinelPipeline:
                     expected_byte_semantics=expected_bs,
                     strict_feature_parity=self.strict_feature_parity,
                 )
+                self._selection_decision = ModelSelectionDecision(
+                    policy_version=(selection_policy.policy_version if selection_policy else "2.0.0-manual-bundle"),
+                    selection_mode="manual_override",
+                    selected_profile_id=Path(model_bundle_dir).name,
+                    selected_bundle_dir=str(model_bundle_dir),
+                    selected_bundle_version=self.model_manager.bundle_version,
+                    fallback_to_baseline_only=False,
+                    environment=host_env,
+                    reasons=[f"Explicit bundle directory selected: {Path(model_bundle_dir).name}."],
+                )
+                try:
+                    setattr(self.model_manager, "selection_decision", self._selection_decision.model_dump(mode="json"))
+                except Exception:
+                    pass
             except (ModelIntegrityError, SchemaValidationError, OSError, ValueError) as exc:
                 self._model_load_error = f"Model bundle load failed ({model_bundle_dir}): {exc}"
                 logger.warning("%s; operating in local-baseline-only mode.", self._model_load_error)
                 self.model_manager = None
-        elif auto_discover_models:
-            try:
-                roots = tuple(model_search_roots) if model_search_roots is not None else ("models/v2", "models")
-                self.model_manager = ModelManager.load_preferred_bundle(
-                    search_roots=roots,
-                    verify_checksums=verify_checksums,
-                    expected_byte_semantics=expected_bs,
-                    strict_feature_parity=self.strict_feature_parity,
+                self._selection_decision = ModelSelectionDecision(
+                    policy_version=(selection_policy.policy_version if selection_policy else "2.0.0-manual-bundle"),
+                    selection_mode="manual_override",
+                    selected_profile_id=Path(model_bundle_dir).name,
+                    selected_bundle_dir=str(model_bundle_dir),
+                    selected_bundle_version="error-baseline-only",
+                    fallback_to_baseline_only=True,
+                    environment=host_env,
+                    reasons=[self._model_load_error],
+                    warnings=["Manual bundle failed validation; safe local-baseline-only fallback engaged."],
                 )
-            except (ModelIntegrityError, SchemaValidationError, OSError, ValueError) as exc:
-                self._model_load_error = f"No usable discovered model bundle: {exc}"
+        elif auto_discover_models or selection_policy is not None:
+            eff_policy = selection_policy or ModelSelectionPolicy(deployment_mode=self._deployment_mode)
+            loaded_mm, decision = AdaptiveModelSelector.select_and_load(
+                search_roots=roots,
+                policy=eff_policy,
+                environment=host_env,
+                verify_checksums=verify_checksums,
+                expected_byte_semantics=expected_bs,
+                strict_feature_parity=self.strict_feature_parity,
+            )
+            self._selection_decision = decision
+            self.model_manager = loaded_mm
+            if self.model_manager is not None:
+                try:
+                    setattr(self.model_manager, "selection_decision", decision.model_dump(mode="json"))
+                except Exception:
+                    pass
+            else:
+                self._model_load_error = "; ".join(decision.reasons) if decision.reasons else "No usable model bundle."
                 logger.info("%s; operating in local-baseline-only mode.", self._model_load_error)
-                self.model_manager = None
         else:
             self.model_manager = None
+            self._selection_decision = ModelSelectionDecision(
+                policy_version="2.0.0-baseline-only",
+                selection_mode="baseline_only",
+                selected_profile_id="baseline-only",
+                selected_bundle_version="unavailable-baseline-only",
+                fallback_to_baseline_only=True,
+                environment=host_env,
+                reasons=["ML auto-discovery disabled; operating in local-baseline-only mode."],
+            )
 
         if preprocessor is not None:
             self.preprocessor: PreprocessorProtocol = preprocessor
@@ -329,10 +404,19 @@ class NetSentinelPipeline:
         if detection_engine is not None:
             self.detection_engine: DetectionEngine | None = detection_engine
         elif self.model_manager is not None:
+            sel_meta = None
+            if self._selection_decision is not None:
+                sel_meta = {
+                    "selected_model_id": self._selection_decision.selected_profile_id,
+                    "selected_model_version": self._selection_decision.selected_bundle_version,
+                    "selection_mode": self._selection_decision.selection_mode,
+                    "policy_version": self._selection_decision.policy_version,
+                }
             self.detection_engine = DetectionEngine(
                 model_manager=self.model_manager,
                 baseline_tracker=self.baseline_tracker,
                 explain_mode=explain_mode,  # type: ignore[arg-type]
+                selection_metadata=sel_meta,
             )
         else:
             self.detection_engine = None
@@ -1206,6 +1290,13 @@ class NetSentinelPipeline:
                 "capture_state": self._capture_state.value,
                 "capture_error": self._capture_error,
                 "capture_interface": self._capture_interface,
+                "deployment_mode": self._deployment_mode,
+                "capture_topology": self._capture_topology,
+                "model_selection": (
+                    self._selection_decision.model_dump(mode="json")
+                    if self._selection_decision is not None
+                    else None
+                ),
                 "feature_parity": parity_info,
             }
             if collector_metrics_dict is not None:

@@ -94,6 +94,7 @@ class SQLiteIncidentStore:
 
     def _connect_and_init(self) -> None:
         with self._lock:
+            conn: sqlite3.Connection | None = None
             try:
                 conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
                 if not self._is_memory:
@@ -134,6 +135,11 @@ class SQLiteIncidentStore:
                 conn.commit()
                 self._conn = conn
             except (sqlite3.Error, OSError) as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
                 self._persistence_errors += 1
                 self._last_persistence_error = f"Incident DB init failed ({self.db_path}): {exc}"
                 logger.warning("%s", self._last_persistence_error)

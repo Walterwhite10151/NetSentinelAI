@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any, Mapping
 
 import numpy as np
 
@@ -110,6 +111,11 @@ class DecisionEngine:
         ood_distance: float,
         ood_out_of_range_ratio: float,
         baseline_assessment: BaselineAssessment,
+        *,
+        calibration_status: Mapping[str, Any] | None = None,
+        packet_len_max: float | None = None,
+        rsc_coalesced: bool = False,
+        selection_metadata: Mapping[str, Any] | None = None,
     ) -> FlowDecisionOutput:
         """Evaluate all signals for one flow and return a transparent verdict and audit breakdown."""
         p = self.policy
@@ -206,18 +212,43 @@ class DecisionEngine:
         high_agreement_malicious = (
             supervised_attack_strong and models_agree_binary and models_agree_multi
         )
+        high_confidence_ood_malicious = (
+            high_agreement_malicious
+            and weighted_bin >= max(p.attack_threshold, p.ood_override_min_binary_prob)
+        )
         supervised_borderline = (
             weighted_bin >= p.review_threshold
             or multiclass_attack_prob >= p.review_threshold
         )
+        rf_bin_cal = True
+        xgb_bin_cal = True
+        if isinstance(calibration_status, Mapping):
+            rf_slot = calibration_status.get("rf_binary")
+            xgb_slot = calibration_status.get("xgb_binary")
+            if isinstance(rf_slot, Mapping):
+                rf_bin_cal = bool(rf_slot.get("calibrated", True))
+            if isinstance(xgb_slot, Mapping):
+                xgb_bin_cal = bool(xgb_slot.get("calibrated", True))
+        uncalibrated_rf_only_lift = (
+            p.uncalibrated_estimator_guard
+            and high_agreement_malicious
+            and (not rf_bin_cal)
+            and xgb_bin_cal
+            and xgb_b < p.attack_threshold
+        )
 
-        # Gate 1: Extreme OOD or Uncorroborated OOD -> UNKNOWN_OOD
+        # Gate 1: Extreme OOD or Uncorroborated/Weak-Agreement OOD -> UNKNOWN_OOD
         if is_extreme_ood:
             triggered_gates.append("EXTREME_OOD_OVERRIDE")
             reasons.append(
                 f"Feature-space OOD distance ({ood_dist:.2f}) exceeds extreme OOD threshold "
                 f"({p.extreme_ood_override_threshold:.2f}); refusing to extrapolate supervised attack labels."
             )
+            if rsc_coalesced or (packet_len_max is not None and packet_len_max > 1514.0):
+                triggered_gates.append("NIC_SEGMENT_COALESCING_DETECTED")
+                reasons.append(
+                    f"Packet size ({packet_len_max or 0.0:.0f}B > 1514B MTU) indicates NIC RSC/LRO coalescing or jumbo framing."
+                )
             verdict = Verdict.UNKNOWN_OOD
             attack_category = None
             severity = Severity.MEDIUM
@@ -226,12 +257,24 @@ class DecisionEngine:
             if is_local_drift:
                 self._append_local_drift_evidence(triggered_gates, reasons, baseline_assessment)
 
-        elif is_moderate_ood and not high_agreement_malicious:
+        elif is_moderate_ood and not high_confidence_ood_malicious:
             triggered_gates.append("OOD_TRAFFIC_GATE")
-            reasons.append(
-                f"Flow lies outside training reference bounds (ood_distance={ood_dist:.2f}, "
-                f"out_of_range_ratio={ood_oor:.2f}) without high-agreement malicious consensus."
-            )
+            if high_agreement_malicious and not high_confidence_ood_malicious:
+                reasons.append(
+                    f"Moderate OOD feature shift (ood_distance={ood_dist:.2f}, oof={ood_oor:.2f}) "
+                    f"with weighted_bin={weighted_bin:.3f} below OOD override floor "
+                    f"({max(p.attack_threshold, p.ood_override_min_binary_prob):.2f}); holding in UNKNOWN_OOD."
+                )
+            else:
+                reasons.append(
+                    f"Flow lies outside training reference bounds (ood_distance={ood_dist:.2f}, "
+                    f"out_of_range_ratio={ood_oor:.2f}) without high-confidence malicious consensus."
+                )
+            if rsc_coalesced or (packet_len_max is not None and packet_len_max > 1514.0):
+                triggered_gates.append("NIC_SEGMENT_COALESCING_DETECTED")
+                reasons.append(
+                    f"Packet size ({packet_len_max or 0.0:.0f}B > 1514B MTU) indicates host NIC RSC/LRO segment coalescing."
+                )
             if supervised_attack_strong and (not models_agree_binary or not models_agree_multi):
                 triggered_gates.append("OOD_SUPERVISED_DISAGREEMENT")
                 reasons.append(
@@ -248,6 +291,30 @@ class DecisionEngine:
             severity = Severity.MEDIUM if (is_iso_anomaly or supervised_attack_strong or is_local_drift) else Severity.LOW
             action = RecommendedAction.ANALYST_REVIEW
             confidence = float(np.clip(1.0 - uncertainty_score, 0.10, 0.65))
+
+        # Gate 1B: Uncalibrated RF-only lift guard -> UNCERTAIN_REVIEW
+        elif uncalibrated_rf_only_lift:
+            triggered_gates.append("UNCALIBRATED_ESTIMATOR_ABSTENTION")
+            triggered_gates.append("UNCERTAIN_OR_DISAGREEMENT_GATE")
+            reasons.append(
+                f"Calibrated XGBoost probability ({xgb_b:.3f} < {p.attack_threshold:.2f}) disagrees with "
+                f"uncalibrated RF probability ({rf_b:.3f}); refusing confirmed MALICIOUS promotion and queuing for passive review."
+            )
+            if rsc_coalesced or (packet_len_max is not None and packet_len_max > 1514.0):
+                triggered_gates.append("NIC_SEGMENT_COALESCING_DETECTED")
+                reasons.append(
+                    f"Packet size ({packet_len_max or 0.0:.0f}B > 1514B MTU) indicates NIC RSC/LRO coalescing."
+                )
+            if is_local_drift:
+                self._append_local_drift_evidence(triggered_gates, reasons, baseline_assessment)
+            verdict = Verdict.UNCERTAIN_REVIEW
+            attack_category = top_attack_cls if top_attack_prob >= p.category_min_confidence else None
+            severity = Severity.LOW
+            action = RecommendedAction.ANALYST_REVIEW
+            binary_certainty = 2.0 * abs(weighted_bin - 0.5)
+            agreement_factor = 1.0 - max(binary_disagreement, multiclass_jsd)
+            raw_review_conf = binary_certainty * agreement_factor * (1.0 - norm_entropy)
+            confidence = float(np.clip(raw_review_conf, 0.05, 0.40))
 
         # Gate 2: High-Agreement Calibrated Supervised Attack -> MALICIOUS
         elif high_agreement_malicious:
@@ -380,12 +447,27 @@ class DecisionEngine:
                 np.clip(min(1.0 - weighted_bin, normal_prob) * (1.0 - 0.35 * uncertainty_score), 0.0, 1.0)
             )
 
+        guidance: list[str] = []
+        if verdict is Verdict.UNCERTAIN_REVIEW:
+            guidance.append("Collect additional passive flows for this peer/destination before escalating verdict.")
+            if rsc_coalesced or (packet_len_max is not None and packet_len_max > 1514.0):
+                guidance.append("Inspect whether NIC Receive Segment Coalescing (RSC) inflated packet size variance on benign HTTPS/TLS.")
+            if "UNCALIBRATED_ESTIMATOR_ABSTENTION" in triggered_gates:
+                guidance.append("Uncalibrated binary RF disagreed with calibrated XGBoost; compare against a CV-calibrated bundle.")
+        elif verdict is Verdict.UNKNOWN_OOD:
+            guidance.append("Verify passively whether traffic matches expected OS/CDN/RSC updates before treating OOD novelty as hostile.")
+
+        sel_meta = selection_metadata or {}
         breakdown = DecisionBreakdown(
             binary_fusion_weights={"rf_binary": round(w_rf_bin, 4), "xgb_binary": round(w_xgb_bin, 4)},
             multiclass_fusion_weights={"rf_multiclass": round(w_rf_multi, 4), "xgb_multiclass": round(w_xgb_multi, 4)},
             triggered_gates=triggered_gates,
             reasons=reasons,
             passive_only=True,
+            selected_model_id=sel_meta.get("selected_model_id") or sel_meta.get("selected_profile_id"),
+            selected_model_version=sel_meta.get("selected_model_version") or sel_meta.get("selected_bundle_version"),
+            selection_mode=sel_meta.get("selection_mode"),
+            investigation_guidance=guidance,
         )
 
         return FlowDecisionOutput(

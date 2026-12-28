@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from pathlib import Path
 from typing import Any, Literal, Sequence
 
 import numpy as np
@@ -26,6 +27,7 @@ from detection.session_context import SessionContextTracker, is_teardown_fragmen
 from detection.schema import (
     CANONICAL_FEATURE_NAMES,
     SCHEMA_VERSION,
+    UNKNOWN_ATTACK_LABEL,
     RecommendedAction,
     SchemaValidationError,
     Severity,
@@ -33,6 +35,8 @@ from detection.schema import (
     validate_row_bounds,
     verify_schema_compatibility,
 )
+
+_IDX_PKT_LEN_MAX = CANONICAL_FEATURE_NAMES.index("packet_len_max")
 
 
 class DetectionEngine:
@@ -48,6 +52,7 @@ class DetectionEngine:
         top_k_features: int = 5,
         session_context_tracker: SessionContextTracker | None = None,
         enable_session_context: bool = True,
+        selection_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.model_manager = model_manager
         self.baseline_tracker = baseline_tracker
@@ -55,6 +60,11 @@ class DetectionEngine:
         self.explainer = explainer or ShapExplainer(model_manager)
         self.explain_mode = explain_mode
         self.top_k_features = top_k_features
+        self.selection_metadata = dict(selection_metadata) if selection_metadata else {
+            "selected_profile_id": Path(model_manager.bundle_dir).name if model_manager.bundle_dir else model_manager.bundle_version,
+            "selected_bundle_version": model_manager.bundle_version,
+            "selection_mode": "explicit_or_discovered",
+        }
         self.session_context_tracker: SessionContextTracker | None = (
             session_context_tracker
             if session_context_tracker is not None
@@ -248,6 +258,7 @@ class DetectionEngine:
                 )
 
             assert raw_preds is not None
+            pkt_len_max = float(row_vec[_IDX_PKT_LEN_MAX])
             decision = self.decision_engine.evaluate_flow(
                 rf_binary_prob=float(raw_preds.rf_binary_prob[valid_slot]),
                 xgb_binary_prob=float(raw_preds.xgb_binary_prob[valid_slot]),
@@ -257,6 +268,10 @@ class DetectionEngine:
                 ood_distance=float(raw_preds.ood_distance[valid_slot]),
                 ood_out_of_range_ratio=float(raw_preds.ood_out_of_range_ratio[valid_slot]),
                 baseline_assessment=baseline_ctx,
+                calibration_status=self.model_manager.calibration_status,
+                packet_len_max=pkt_len_max,
+                rsc_coalesced=(pkt_len_max > 1514.0),
+                selection_metadata=self.selection_metadata,
             )
 
             verdict = decision.verdict
@@ -277,34 +292,74 @@ class DetectionEngine:
                         metadata=meta
                     )
                     if ctx is not None:
-                        verdict = ctx.verdict
-                        attack_category = ctx.attack_category
-                        severity = ctx.severity
-                        action = ctx.recommended_action
-                        confidence = ctx.calibrated_confidence
-                        uncertainty = max(uncertainty, ctx.uncertainty_score)
-                        gates = list(breakdown.triggered_gates)
-                        for g in ("SESSION_TEARDOWN_CONTINUATION", "SESSION_CONTEXT_INHERITED"):
-                            if g not in gates:
-                                gates.append(g)
-                        reasons = list(breakdown.reasons)
-                        reasons.append(
-                            f"TCP teardown fragment ({ctx_status}, delta={(delta_sec or 0.0)*1000.0:.3f}ms) "
-                            f"correlated on exact 5-tuple to parent closed session '{ctx.session_flow_id}' "
-                            f"(parent verdict={ctx.verdict.value}, category={ctx.attack_category}); "
-                            f"original flow directionality and raw model score "
-                            f"({decision.model_outputs.weighted_binary_attack_prob:.3f}) preserved."
+                        parent_ambiguous = (
+                            ctx.calibrated_confidence < 0.65
+                            or ctx.uncertainty_score >= 0.75
+                            or (
+                                ctx.attack_category in (None, UNKNOWN_ATTACK_LABEL)
+                                and ctx.calibrated_confidence < 0.75
+                            )
                         )
-                        breakdown = breakdown.model_copy(
-                            update={
-                                "triggered_gates": gates,
-                                "reasons": reasons,
-                                "detection_origin": "session_context_inherited",
-                                "session_context_status": "inherited_session",
-                                "parent_session_flow_id": ctx.session_flow_id,
-                                "correlated_incident_key": ctx.incident_key,
-                            }
-                        )
+                        if ctx.verdict is Verdict.MALICIOUS and parent_ambiguous:
+                            verdict = Verdict.UNCERTAIN_REVIEW
+                            attack_category = None
+                            severity = Severity.LOW
+                            action = RecommendedAction.ANALYST_REVIEW
+                            confidence = min(0.38, max(0.08, confidence))
+                            uncertainty = max(0.65, uncertainty)
+                            gates = list(breakdown.triggered_gates)
+                            for g in ("TEARDOWN_ESCALATION_GUARD", "SESSION_CONTEXT_CORRELATED"):
+                                if g not in gates:
+                                    gates.append(g)
+                            reasons = list(breakdown.reasons)
+                            reasons.append(
+                                f"TCP teardown fragment ({ctx_status}, delta={(delta_sec or 0.0)*1000.0:.3f}ms) "
+                                f"matched parent session '{ctx.session_flow_id}', but parent confidence/category was ambiguous "
+                                f"(conf={ctx.calibrated_confidence:.3f}, uncert={ctx.uncertainty_score:.3f}, cat={ctx.attack_category}); "
+                                f"held in UNCERTAIN_REVIEW to prevent teardown false-positive amplification."
+                            )
+                            guidance = list(breakdown.investigation_guidance)
+                            guidance.append("Inspect correlated parent session passively before promoting teardown packets.")
+                            breakdown = breakdown.model_copy(
+                                update={
+                                    "triggered_gates": gates,
+                                    "reasons": reasons,
+                                    "detection_origin": "session_context_inherited",
+                                    "session_context_status": "guarded_teardown_review",
+                                    "parent_session_flow_id": ctx.session_flow_id,
+                                    "correlated_incident_key": ctx.incident_key,
+                                    "investigation_guidance": guidance,
+                                }
+                            )
+                        else:
+                            verdict = ctx.verdict
+                            attack_category = ctx.attack_category
+                            severity = ctx.severity
+                            action = ctx.recommended_action
+                            confidence = ctx.calibrated_confidence
+                            uncertainty = max(uncertainty, ctx.uncertainty_score)
+                            gates = list(breakdown.triggered_gates)
+                            for g in ("SESSION_TEARDOWN_CONTINUATION", "SESSION_CONTEXT_INHERITED"):
+                                if g not in gates:
+                                    gates.append(g)
+                            reasons = list(breakdown.reasons)
+                            reasons.append(
+                                f"TCP teardown fragment ({ctx_status}, delta={(delta_sec or 0.0)*1000.0:.3f}ms) "
+                                f"correlated on exact 5-tuple to parent closed session '{ctx.session_flow_id}' "
+                                f"(parent verdict={ctx.verdict.value}, category={ctx.attack_category}); "
+                                f"original flow directionality and raw model score "
+                                f"({decision.model_outputs.weighted_binary_attack_prob:.3f}) preserved."
+                            )
+                            breakdown = breakdown.model_copy(
+                                update={
+                                    "triggered_gates": gates,
+                                    "reasons": reasons,
+                                    "detection_origin": "session_context_inherited",
+                                    "session_context_status": "inherited_session",
+                                    "parent_session_flow_id": ctx.session_flow_id,
+                                    "correlated_incident_key": ctx.incident_key,
+                                }
+                            )
                     elif meta.identity_status == "unverified_midstream":
                         verdict = Verdict.UNCERTAIN_REVIEW
                         attack_category = None

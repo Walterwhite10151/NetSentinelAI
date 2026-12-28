@@ -259,6 +259,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Launch NetSentinel AI 2.0 passive SOC dashboard cleanly.")
     parser.add_argument("--mode", choices=["live", "demo"], default="live", help="Initial dashboard mode (default: live).")
     parser.add_argument("--interface", default=None, help="Passive capture interface name (e.g. 'Wi-Fi', 'eth0').")
+    parser.add_argument(
+        "--deployment-mode",
+        choices=["endpoint", "network_sensor"],
+        default="endpoint",
+        help="Operational topology: local endpoint NIDS or SPAN/TAP network sensor.",
+    )
+    parser.add_argument(
+        "--topology",
+        choices=["local_nic", "span_mirror", "network_tap"],
+        default=None,
+        help="Capture topology (default: local_nic for endpoint, span_mirror for network_sensor).",
+    )
+    parser.add_argument(
+        "--promiscuous",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable promiscuous NIC mode (defaults to enabled in network_sensor mode).",
+    )
     parser.add_argument("--models-root", default=None, help="Directory containing candidate ML bundle folders (env NETSENTINEL_MODELS_ROOT).")
     parser.add_argument(
         "--model-profile",
@@ -296,15 +314,41 @@ def main(argv: list[str] | None = None) -> int:
         check_capture_privileges=bool(args.probe_privileges or (not args.check_only and args.auto_capture)),
     )
 
+    env_report = adapter = None
+    try:
+        from agent.platform_adapter import PlatformAdapter
+
+        adapter = PlatformAdapter()
+        eff_topo = args.topology or ("span_mirror" if args.deployment_mode == "network_sensor" else "local_nic")
+        eff_promisc = args.promiscuous if args.promiscuous is not None else (args.deployment_mode == "network_sensor")
+        env_report = adapter.check_capture_environment(
+            interface=args.interface,
+            deployment_mode=args.deployment_mode,
+            promiscuous=eff_promisc,
+        )
+    except Exception:
+        eff_topo = args.topology or ("span_mirror" if args.deployment_mode == "network_sensor" else "local_nic")
+        eff_promisc = bool(args.promiscuous) if args.promiscuous is not None else (args.deployment_mode == "network_sensor")
+
     print("=== NetSentinel AI 2.0 Startup Preflight ===")
     print(
         f"OS: {report['os']} | Python: {report['python_version']} "
         f"(venv={'yes' if report['venv_active'] else 'no'}) | Passive-Only: YES"
     )
     print(
-        f"Mode: {mode_upper} | Interfaces discovered: {len(report['interfaces'])} | "
+        f"Mode: {mode_upper} | Deployment: {args.deployment_mode} ({eff_topo}, promiscuous={eff_promisc}) | "
+        f"Interfaces discovered: {len(report['interfaces'])} | "
         f"Interface: {args.interface or 'auto'} | Profile: {args.model_profile or 'auto'}"
     )
+    if env_report:
+        vis_note = env_report.get("visibility_limitation")
+        if vis_note:
+            print(f"VISIBILITY NOTE: {vis_note}")
+        if env_report.get("privilege_likely_sufficient") is False and mode_upper == "LIVE":
+            print(
+                "PRIVILEGE WARNING: Current process lacks raw capture privileges on this OS "
+                f"({env_report.get('privilege_detail')})."
+            )
     if report["interfaces"]:
         print("Available NICs:", ", ".join(report["interfaces"]))
     for label, dmeta in report["db_diagnostics"].items():
@@ -324,6 +368,9 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ.copy()
     env["NETSENTINEL_MODE"] = mode_upper
     env["NETSENTINEL_AUTO_CAPTURE"] = "1" if args.auto_capture else "0"
+    env["NETSENTINEL_DEPLOYMENT_MODE"] = args.deployment_mode
+    env["NETSENTINEL_CAPTURE_TOPOLOGY"] = eff_topo
+    env["NETSENTINEL_PROMISCUOUS"] = "1" if eff_promisc else "0"
     env["NETSENTINEL_BASELINE_DB"] = args.baseline_db
     env["NETSENTINEL_INCIDENT_DB"] = args.incident_db
     env["NETSENTINEL_MAX_INCIDENTS"] = str(max(1, int(args.max_incidents)))

@@ -35,6 +35,11 @@ from detection.contracts import (
 from detection.dashboard_fixtures import build_sample_dashboard_snapshot
 from detection.local_baseline import LocalBaselineTracker
 from detection.model_manager import ModelManager
+from detection.model_selection import (
+    DeploymentMode,
+    ModelSelectionDecision,
+    ModelSelectionPolicy,
+)
 from detection.pipeline import CaptureState, NetSentinelPipeline
 from detection.schema import Severity, Verdict
 
@@ -435,6 +440,9 @@ class DashboardDataService:
         models_root: str | Path | None = None,
         model_profile: str | None = None,
         interface: str | None = None,
+        deployment_mode: DeploymentMode | None = None,
+        capture_topology: str | None = None,
+        promiscuous: bool | None = None,
         auto_start_capture: bool = True,
         activity_limit: int = 250,
         incident_limit: int = 250,
@@ -452,6 +460,9 @@ class DashboardDataService:
         env_models_root = os.environ.get("NETSENTINEL_MODELS_ROOT")
         env_profile = os.environ.get("NETSENTINEL_MODEL_PROFILE")
         env_iface = os.environ.get("NETSENTINEL_INTERFACE")
+        env_dep_mode = os.environ.get("NETSENTINEL_DEPLOYMENT_MODE")
+        env_topo = os.environ.get("NETSENTINEL_CAPTURE_TOPOLOGY")
+        env_promisc = os.environ.get("NETSENTINEL_PROMISCUOUS")
 
         self._baseline_db_path = (
             Path(baseline_db_path)
@@ -483,6 +494,16 @@ class DashboardDataService:
         self._selected_model_profile: str | None = raw_prof.strip() if raw_prof and raw_prof.strip() else None
         raw_iface = interface if interface is not None else env_iface
         self._selected_interface = raw_iface.strip() if raw_iface and raw_iface.strip() else None
+        raw_dep = str(deployment_mode or env_dep_mode or "endpoint").strip().lower()
+        self._deployment_mode: DeploymentMode = "network_sensor" if raw_dep == "network_sensor" else "endpoint"
+        raw_topo = str(capture_topology or env_topo or ("span_mirror" if self._deployment_mode == "network_sensor" else "local_nic")).strip()
+        self._capture_topology: str = raw_topo if raw_topo in ("local_nic", "span_mirror", "network_tap") else "local_nic"
+        if promiscuous is not None:
+            self._promiscuous: bool = bool(promiscuous)
+        elif env_promisc is not None and env_promisc.strip():
+            self._promiscuous = env_promisc.strip().lower() in ("1", "true", "yes")
+        else:
+            self._promiscuous = self._deployment_mode == "network_sensor"
         self._auto_start_capture = bool(auto_start_capture)
         self._activity_limit = max(1, min(int(activity_limit), 1000))
         self._incident_limit = max(1, min(int(incident_limit), 1000))
@@ -520,6 +541,57 @@ class DashboardDataService:
     def selected_models_root(self) -> str | None:
         return self._models_root
 
+    @property
+    def deployment_mode(self) -> DeploymentMode:
+        return self._deployment_mode
+
+    @property
+    def capture_topology(self) -> str:
+        return self._capture_topology
+
+    @property
+    def promiscuous(self) -> bool:
+        return self._promiscuous
+
+    def set_deployment_mode(
+        self,
+        deployment_mode: DeploymentMode,
+        *,
+        capture_topology: str | None = None,
+        promiscuous: bool | None = None,
+        reload_pipeline: bool = True,
+    ) -> DashboardState:
+        """Switch deployment profile between Endpoint NIDS and Network Sensor NIDS."""
+        new_mode: DeploymentMode = "network_sensor" if deployment_mode == "network_sensor" else "endpoint"
+        new_topo = capture_topology or ("span_mirror" if new_mode == "network_sensor" else "local_nic")
+        new_promisc = bool(promiscuous) if promiscuous is not None else (new_mode == "network_sensor")
+        changed = (
+            new_mode != self._deployment_mode
+            or new_topo != self._capture_topology
+            or new_promisc != self._promiscuous
+        )
+        self._deployment_mode = new_mode
+        self._capture_topology = new_topo
+        self._promiscuous = new_promisc
+        if reload_pipeline and changed and self._mode is DashboardMode.LIVE:
+            return self.retry_live_initialization()
+        return self.get_state()
+
+    def get_capture_environment_check(self) -> dict[str, Any]:
+        """Inspect OS, privileges, interfaces, and SPAN/endpoint visibility notes."""
+        return self._platform_adapter.check_capture_environment(
+            interface=self._selected_interface,
+            deployment_mode=self._deployment_mode,
+            promiscuous=self._promiscuous,
+        )
+
+    def get_model_selection_decision(self) -> dict[str, Any] | None:
+        if self._mode is DashboardMode.LIVE and self._pipeline is not None:
+            snap_dec = self._pipeline.get_dashboard_snapshot(activity_limit=1, incident_limit=1).pipeline_health.get("model_selection")
+            if isinstance(snap_dec, dict):
+                return snap_dec
+        return None
+
     def _search_roots(self) -> tuple[str, ...]:
         if self._models_root:
             return (self._models_root, "models/v2", "models")
@@ -530,7 +602,7 @@ class DashboardDataService:
         options: list[ModelProfileOption] = [
             ModelProfileOption(
                 profile_id="auto",
-                label="Auto-discover (Default priority: candidate_003)",
+                label="Adaptive Policy (Deterministic ModelSelectionPolicy)",
                 mode_kind="auto",
                 bundle_version="auto",
                 schema_compatible=True,
@@ -581,7 +653,7 @@ class DashboardDataService:
     def set_model_profile(self, profile: str | None, *, reload_pipeline: bool = True) -> DashboardState:
         """Select explicit model profile ('auto', 'baseline-only', folder name, or bundle path)."""
         cleaned = profile.strip() if profile and profile.strip() else None
-        new_prof = None if cleaned in (None, "auto", "Auto-discover (Default priority: candidate_003)") else cleaned
+        new_prof = None if cleaned in (None, "auto", "Auto-discover (Default priority: candidate_003)", "Adaptive Policy (Deterministic ModelSelectionPolicy)") else cleaned
         changed = new_prof != self._selected_model_profile
         self._selected_model_profile = new_prof
         if reload_pipeline and changed and self._mode is DashboardMode.LIVE:
@@ -642,6 +714,9 @@ class DashboardDataService:
         return NetworkCollector(
             config=CollectorConfig(
                 interface=interface,
+                promiscuous=self._promiscuous,
+                deployment_mode=self._deployment_mode,
+                capture_topology=self._capture_topology,  # type: ignore[arg-type]
                 idle_timeout_sec=15.0,
                 fin_timeout_sec=2.0,
                 expiration_poll_interval_sec=0.25,
@@ -693,12 +768,28 @@ class DashboardDataService:
                             None,
                         )
                         bundle_dir = matched if matched is not None else prof_path
+                sel_policy = (
+                    ModelSelectionPolicy(
+                        selection_mode="baseline_only",
+                        manual_profile_or_dir="baseline-only",
+                        deployment_mode=self._deployment_mode,
+                    )
+                    if not auto_disc and bundle_dir is None
+                    else ModelSelectionPolicy(
+                        selection_mode="adaptive" if auto_disc else "manual_override",
+                        manual_profile_or_dir=str(bundle_dir) if bundle_dir is not None else None,
+                        deployment_mode=self._deployment_mode,
+                    )
+                )
                 pipe = NetSentinelPipeline(
                     collector=collector,
                     baseline_tracker=baseline,
                     model_bundle_dir=bundle_dir,
                     model_search_roots=search_roots,
                     auto_discover_models=auto_disc,
+                    selection_policy=sel_policy,
+                    deployment_mode=self._deployment_mode,
+                    capture_topology=self._capture_topology,
                     max_incidents=self._max_incidents,
                     incident_db_path=self._incident_db_path,
                     incident_archive_dir=self._incident_archive_dir,

@@ -1,98 +1,73 @@
-# NETSENTINEL AI 2.0 — Adaptive Cross-Platform Network Intrusion Detection System
+# NetSentinel AI 2.0
 
-**Project Lead & System Architect:** Martin Patel  
-**Supported Platforms:** Windows, Linux, macOS (local execution)
+**Passive, Local-First Network Intrusion Detection System (Endpoint NIDS & Network Sensor NIDS)**
 
-NETSENTINEL AI 2.0 is a freshly built, open-source, passive Network Intrusion Detection System (NIDS) focused on cross-environment generalization, calibrated uncertainty handling, local behavioural adaptation without unverified global retraining, and SHAP-based explainability.
+NetSentinel AI 2.0 combines passive packet capture (`Npcap` on Windows, `AF_PACKET`/`libpcap` on Linux, `BPF` on macOS), canonical L3 IP-total feature engineering (`Schema 2.0.0`), per-device isolated behavioural baselines in WAL SQLite, a calibrated 5-model hybrid detection suite, session-aware teardown correlation, and an interactive Streamlit SOC dashboard.
 
----
-
-## Core Architecture & Documentation
-
-- [PROJECT_ARCHITECTURE.md](PROJECT_ARCHITECTURE.md) — 5-layer architecture, ML design, and safety invariants
-- [FEATURE_SCHEMA.md](FEATURE_SCHEMA.md) — Canonical 28-feature schema (`v2.0.0`) & 6-class attack taxonomy
-- [INTEGRATION_CONTRACT.md](INTEGRATION_CONTRACT.md) — Team module boundaries & cross-team interfaces
-
-### Central Detection Package (`detection/`)
-- `detection/schema.py` — Canonical feature definitions, taxonomy enums, and matrix/DataFrame validation
-- `detection/contracts.py` — Typed Pydantic contracts & runtime `Protocol` interfaces for Vivek, Krish, Ayush, and Divy
-- `detection/model_manager.py` — Calibrated RF (binary & multiclass), calibrated XGBoost (binary & multiclass), Isolation Forest, OOD stats, and SHA-256 bundle persistence
-- `detection/decision_engine.py` — Non-blind weighted fusion, inter-model agreement, OOD/uncertainty gating, 5-state verdict assignment (`NORMAL`, `MALICIOUS`, `UNUSUAL_BEHAVIOUR`, `UNKNOWN_OOD`, `UNCERTAIN_REVIEW`)
-- `detection/local_baseline.py` — SQLite-backed local behavioural baseline with warm-up & anti-poisoning guards
-- `detection/explainability.py` — SHAP `TreeExplainer` risk/mitigating drivers with non-proof disclaimer
-- `detection/detection_engine.py` — Unified orchestrator (`DetectionEngine`)
-
-### Integrated Upstream Packages (`agent/`, `data_pipeline/`)
-- `agent/` (**Vivek** — Network Collector): `PlatformAdapter`, `ScapyCaptureBackend`, `WindowAggregator`, `FlowAggregator`, and `NetworkCollector` (`CollectorProtocol` -> `RawNetworkFlow`)
-- `data_pipeline/` (**Krish** — Dataset Engineering, Feature Engineering & Preprocessing): `CSVIngestionEngine`, `LabelNormalizer`, `FeatureEngineer`, `FlowPreprocessor` (`PreprocessorProtocol` -> `ProcessedFlowBatch`), `DatasetSplitter`, `DataQualityMonitor`, `OODReferenceArtifact`, and `DataPipeline`
-
-### Team Ownership Boundaries
-- **Vivek:** Network Collector (`agent/`, `CollectorProtocol` -> `RawNetworkFlow`)
-- **Krish:** Dataset Engineering, Feature Engineering & Preprocessing (`data_pipeline/`, `PreprocessorProtocol` -> `ProcessedFlowBatch`)
-- **Martin Patel:** Software Architecture & Central Detection Engine (`detection/`)
-- **Ayush:** Model Evaluation & Threshold Optimization (`EvaluatorProtocol` -> `DecisionPolicy`)
-- **Divy:** Streamlit Dashboard & Packaging (`DashboardConsumerProtocol`)
+> **Strictly Passive Guarantee:** NetSentinel AI 2.0 performs zero active scanning, probing, packet injection, or automated firewall blocking. All alerts and recommended actions are advisory only.
 
 ---
 
-## Setup Instructions (Windows, Linux, macOS)
+## Key Features
 
-### 1. Create a Virtual Environment
+- **Dual Deployment Modes:** Configure **Endpoint NIDS** (`local_nic`, non-promiscuous default) or **Network Sensor NIDS** (`span_mirror` / `network_tap`, promiscuous capture with 802.1Q VLAN parsing and explicit visibility warnings).
+- **Canonical Schema `2.0.0` & L3 Parity:** 28 exact flow features (`l3_ip_total`) with genuine 60-second `src_unique_dst_ports_window` tracking across offline PCAP preparation and live collection.
+- **Deterministic Adaptive Model Governance (`ModelSelectionPolicy`):** Auditable per-session bundle selection verifying SHA-256 checksums, `l3_ip_total` parity, estimator calibration, validation provenance, deployment topology, and host RAM budget — with manual override and safe `local-baseline-only` fallback.
+- **Five-State Explainable Verdicts:** `NORMAL`, `MALICIOUS`, `UNUSUAL_BEHAVIOUR`, `UNKNOWN_OOD`, and `UNCERTAIN_REVIEW` (with SHAP explanations, uncalibrated-estimator guard, high-confidence OOD override gate, NIC RSC coalescing hints, ambiguous-parent teardown guard, and passive investigation guidance).
+- **Isolated Device Baselines & Durable Persistence:** 4-tier device identity provenance (`VERIFIED`, `MAC_DERIVED`, `INTERFACE_FALLBACK`, `UNVERIFIED`), SEC-04 ownership protections, `NORMAL`-only Welford updates, corruption-tolerant SQLite incident persistence, and bounded-queue degradation telemetry.
 
-**Windows (PowerShell):**
+---
+
+## Quick Start
+
+### Windows (PowerShell)
+
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+.\scripts\install.ps1
+$env:NETSENTINEL_MODELS_ROOT = "<PATH_TO_MODELS_V2>"
+.venv\Scripts\python.exe scripts/start_netsentinel.py --mode live --deployment-mode endpoint --interface "Wi-Fi"
 ```
 
-**Linux / macOS:**
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 2. Run the Test Suite
+### Linux / macOS
 
 ```bash
-pytest
+chmod +x scripts/install.sh
+./scripts/install.sh
+export NETSENTINEL_MODELS_ROOT="<PATH_TO_MODELS_V2>"
+.venv/bin/python scripts/start_netsentinel.py --mode live --deployment-mode network_sensor --topology span_mirror --interface "eth0"
 ```
 
-### 3. Launch the SOC Dashboard (Streamlit)
+### Offline Demonstration & Verification Tools
 
 ```bash
-streamlit run dashboard/app.py
-```
-
-The dashboard starts in **DEMO MODE** (using deterministic M1 fixtures from `detection/dashboard_fixtures.py`) and supports switching explicitly to **LIVE MODE** (`NetSentinelPipeline`). If no live pipeline or model bundle is available, LIVE MODE displays an explicit status/error message rather than silently substituting demo data.
-
-### 4. Run the Synthetic Integration Demos
-
-```bash
-python scripts/demo_synthetic_pipeline.py
-python scripts/demo_preprocessing_pipeline.py
-```
-
-### 5. End-to-End Integration Pattern (Live / Batch)
-
-```python
-from agent import CollectorConfig, NetworkCollector
-from data_pipeline import FlowPreprocessor, PreprocessingConfig
-from detection import DetectionEngine
-
-preprocessor = FlowPreprocessor(PreprocessingConfig(scaling_strategy="none"))
-raw_flows = collector.collect_batch(max_flows=100, timeout_sec=5.0)
-batch = preprocessor.transform(raw_flows)
-if batch.records:  # guard required because analyze_batch() expects >= 1 flow
-    report = detection_engine.analyze_batch(batch)
+python scripts/demo_release_workflow.py
+python scripts/verify_bundles.py --models-root <PATH_TO_MODELS_V2>
+python scripts/manage_db.py verify --incident-db data/netsentinel_live_incidents.db --baseline-db data/netsentinel_live_baseline.db
 ```
 
 ---
 
-## Key Design & Safety Guarantees
-- **No Automatic Blocking:** All verdicts emit passive advisory actions (`LOG_ONLY`, `MONITOR`, `ANALYST_REVIEW`, `HIGH_PRIORITY_ALERT`).
-- **Isolation Forest != Attack:** Unsupervised anomalies without supervised corroboration produce `UNUSUAL_BEHAVIOUR` or `UNKNOWN_OOD`, never confirmed `MALICIOUS`.
-- **No Blind Probability Averaging:** Model fusion weights and thresholds are explicitly parameterized via `DecisionPolicy` and logged in `DecisionBreakdown`.
-- **No Unverified Global Retraining:** `LocalBaselineTracker` stores local drift statistics in SQLite (`WAL` mode) with a mandatory warm-up period and normal-only updates, leaving global classifiers immutable.
-- **SHAP Epistemic Disclaimer:** Every explanation explicitly states that feature attributions explain model behaviour and do not constitute proof of an attack.
+## Verified Scope & Explicit Release Restrictions
+
+- **Automated Test Suite:** `191 passed` (`pytest -q`), `pip check` clean, and live Streamlit UI verified across `Overview`, `Live Network Monitor`, and `Model Insights`.
+- **Windows 11 Endpoint Capture:** `VERIFIED` (live Wi-Fi packet capture, flow processing, restart persistence).
+- **Linux WSL2:** `PARTIALLY VERIFIED` (interface discovery and unprivileged `AF_PACKET` permission failure verified on WSL2 kernel `6.18.33.2`; full Scapy/ML capture in WSL2 blocked by missing Linux packages/`CAP_NET_RAW`).
+- **macOS Physical Hardware:** `BLOCKED` (no physical macOS host available; adapter/BPF unit-tested only).
+- **Physical Managed Switch SPAN Port:** `PARTIALLY VERIFIED` (promiscuous NIC open and multi-MAC 802.1Q/RSC replay verified locally; no physical switch mirror port available).
+- **`PORT_SCAN` & Unseen-Host `Slowloris`:** `NOT VERIFIED` (`PORT_SCAN` has zero training/test support; CSE-CIC-IDS2018 Slowloris originates from a single host pair).
+
+---
+
+## Documentation Index
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) & [FINAL_ARCHITECTURE.md](FINAL_ARCHITECTURE.md) — Runtime pipeline, components, and frozen topology
+- [INSTALLATION.md](INSTALLATION.md) — Windows, Linux, and macOS installation & capture setup
+- [USER_GUIDE.md](USER_GUIDE.md) — CLI usage, SOC dashboard pages, and verdict interpretation
+- [ADMINISTRATOR_GUIDE.md](ADMINISTRATOR_GUIDE.md) — Endpoint vs SPAN/TAP operation, configuration, SQLite lifecycle, troubleshooting
+- [SECURITY.md](SECURITY.md) — Passive-only guarantees, SEC-04 identity protections, supply-chain and bounds safety
+- [MODEL_CARD.md](MODEL_CARD.md) — Candidate `003`–`006` benchmarks across `test.npz`, held-out PCAPs, and ambient replay
+- [DATASET_PROVENANCE.md](DATASET_PROVENANCE.md) — Official CSE-CIC-IDS2018 PCAP reconstruction and split counts
+- [TESTING_AND_VALIDATION.md](TESTING_AND_VALIDATION.md) — Verified test suites, UI browser checks, and platform results
+- [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) — Unverified attack classes, OS/SPAN boundaries, and RSC/cold-start notes
+- [RELEASE_NOTES.md](RELEASE_NOTES.md) — NetSentinel AI `2.0.0` changelog and restricted scope summary
+- [FINAL_PROJECT_COMPLETION_REPORT.md](FINAL_PROJECT_COMPLETION_REPORT.md) | [FINAL_ACCEPTANCE_MATRIX.md](FINAL_ACCEPTANCE_MATRIX.md) | [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)

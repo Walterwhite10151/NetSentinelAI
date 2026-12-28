@@ -193,9 +193,21 @@ def render_threat_detection_page(state: DashboardState) -> None:
                 st.json(alert.ood_evidence)
 
             st.markdown("**Decision Breakdown**")
+            sel_id = alert.decision_breakdown.selected_model_id
+            sel_mode = alert.decision_breakdown.selection_mode
+            if sel_id or sel_mode:
+                st.caption(
+                    f"Model Identity: `{sel_id or 'baseline-only'}` · "
+                    f"Selection Mode: `{sel_mode or 'explicit'}` · "
+                    f"Origin: `{alert.decision_breakdown.detection_origin}`"
+                )
             st.write(f"Triggered gates: `{', '.join(alert.decision_breakdown.triggered_gates) or 'None'}`")
             for reason in alert.decision_breakdown.reasons:
                 st.markdown(f"- {reason}")
+            if alert.decision_breakdown.investigation_guidance:
+                st.markdown("**Passive Investigation Workflow (`UNCERTAIN_REVIEW` / `UNKNOWN_OOD`)**")
+                for tip in alert.decision_breakdown.investigation_guidance:
+                    st.markdown(f"- {tip}")
 
             if alert.explanation is not None:
                 st.markdown(f"**SHAP Explainability** (`{alert.explanation.model_used}` → `{alert.explanation.target_label}`)")

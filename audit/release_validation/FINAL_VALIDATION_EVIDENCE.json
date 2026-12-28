@@ -1,0 +1,3645 @@
+{
+  "env_os": {
+    "windows_11": {
+      "status": "VERIFIED (Endpoint live capture) / PARTIALLY VERIFIED (Network Sensor SPAN/TAP)",
+      "env_endpoint": {
+        "os_name": "windows",
+        "deployment_mode": "endpoint",
+        "promiscuous": false,
+        "scapy_available": true,
+        "pcap_driver_available": true,
+        "privilege_likely_sufficient": true,
+        "privilege_detail": "standard_user_npcap_check_required",
+        "discovered_interfaces": [
+          "Ethernet",
+          "vEthernet (WSL (Hyper-V firewall))",
+          "Local Area Connection* 3",
+          "Local Area Connection* 4",
+          "Ethernet 2",
+          "Wi-Fi",
+          "Loopback Pseudo-Interface 1",
+          "Local Area Connection* 10",
+          "Local Area Connection* 11",
+          "Local Area Connection* 12"
+        ],
+        "selected_interface": "Wi-Fi",
+        "visibility_limitation": "Endpoint mode: captures passive traffic terminating at or originating from the host interface.",
+        "passive_only": true
+      },
+      "env_network_sensor": {
+        "os_name": "windows",
+        "deployment_mode": "network_sensor",
+        "promiscuous": true,
+        "scapy_available": true,
+        "pcap_driver_available": true,
+        "privilege_likely_sufficient": true,
+        "privilege_detail": "standard_user_npcap_check_required",
+        "discovered_interfaces": [
+          "Ethernet",
+          "vEthernet (WSL (Hyper-V firewall))",
+          "Local Area Connection* 3",
+          "Local Area Connection* 4",
+          "Ethernet 2",
+          "Wi-Fi",
+          "Loopback Pseudo-Interface 1",
+          "Local Area Connection* 10",
+          "Local Area Connection* 11",
+          "Local Area Connection* 12"
+        ],
+        "selected_interface": "Wi-Fi",
+        "visibility_limitation": "Network sensor mode (promiscuous capture): requires wired SPAN/mirror port or network TAP; ordinary Wi-Fi client adapters only observe local host/broadcast frames.",
+        "passive_only": true
+      },
+      "endpoint_wifi_capture": {
+        "capture_state_after_stop": "stopped",
+        "capture_error": null,
+        "selected_model_profile": "candidate_003_cse2018_l3",
+        "selected_model_version": "2.0.0-cse2018-l3-003",
+        "packets_captured": 3362,
+        "packets_processed": 3362,
+        "packets_dropped": 0,
+        "rsc_coalesced_packets": 0,
+        "rsc_coalescing_detected": false,
+        "flows_emitted": 25,
+        "flows_processed": 25,
+        "baseline_devices": 1,
+        "incidents_persisted": 6,
+        "passive_only": true,
+        "restart_retained_devices": 1,
+        "restart_retained_incidents": 6
+      },
+      "network_sensor_validation": {
+        "hardware_span_port_status": "PARTIALLY VERIFIED (no physical SPAN switch mirror port or network TAP in test environment)",
+        "live_promiscuous_open_attempt": {
+          "opened_cleanly": true,
+          "packets_captured_3s": 731,
+          "capture_errors": 0,
+          "promiscuous": true,
+          "deployment_mode": "network_sensor",
+          "capture_topology": "span_mirror"
+        },
+        "span_vlan_rsc_multi_mac_replay": {
+          "vlan_frames_parsed": 2,
+          "rsc_coalesced_packets": 1,
+          "distinct_mac_scopes_isolated": [
+            "mac:00:11:22:33:44:02"
+          ],
+          "selected_sensor_model": "candidate_006_cse2018_l3_cal",
+          "flows_processed": 2
+        }
+      }
+    },
+    "linux_wsl2": {
+      "status": "PARTIALLY VERIFIED (kernel/stdlib interface discovery & unprivileged AF_PACKET PermissionError verified; full Scapy/ML runtime capture BLOCKED by missing Linux pip/packages & unprivileged CapEff=0)",
+      "probe": {
+        "system": "Linux",
+        "release": "6.18.33.2-microsoft-standard-WSL2",
+        "python_version": "3.14.4",
+        "euid": 1000,
+        "cap_eff_hex": "0000000000000000",
+        "libpcap_found": false,
+        "sys_class_net": [
+          "eth0",
+          "lo"
+        ],
+        "af_packet_raw_open_ok": false,
+        "af_packet_raw_error": "PermissionError: [Errno 1] Operation not permitted",
+        "python_packages": {
+          "numpy": false,
+          "pandas": false,
+          "sklearn": false,
+          "xgboost": false,
+          "pydantic": false,
+          "scapy": false,
+          "streamlit": false
+        }
+      }
+    },
+    "macos": {
+      "status": "BLOCKED",
+      "reason": "No physical macOS host or Apple Silicon/Darwin VM is available in the validation environment. Cross-platform PlatformAdapter('macos') interface and /dev/bpf0 privilege checks are unit-tested only."
+    }
+  },
+  "reliability_sec": {
+    "queue_overflow_recovery": {
+      "submitted": 12,
+      "accepted": 3,
+      "dropped": 9,
+      "degraded_during_or_post_overflow": true,
+      "acknowledge_cleared": true
+    },
+    "sqlite_corruption_recovery": {
+      "backup_ok": true,
+      "degraded_on_corrupt_without_crash": true,
+      "restore_ok": true,
+      "integrity_ok_after_restore": true,
+      "safety_backup_created": true
+    },
+    "bundle_tamper_sha256_rejection": {
+      "rejected": true,
+      "error": "SHA-256 verification failed for 'rf_binary.joblib': expected=2f9228818b28da704721795b984052fdf1eea7583d23cc519aa12a812bf84107, actual=9ecfa150d378eb20cefc9f4c56b29695fc68db4fd4b0d2b9c17fb2af78710457"
+    },
+    "input_bounds_and_nan_rejection": {
+      "nan_rejected": true,
+      "zero_ports_rejected": true
+    }
+  },
+  "ambient": {
+    "trace_source": "M16 927-flow lossless ambient Wi-Fi capture (513.99s, 0 drops, no ground-truth labels asserted)",
+    "total_flows": 927,
+    "candidates": {
+      "c003": {
+        "before_remediation": {
+          "bundle_version": "2.0.0-cse2018-l3-003",
+          "total_flows": 927,
+          "excluded": 0,
+          "verdict_counts": {
+            "UNCERTAIN_REVIEW": 87,
+            "NORMAL": 573,
+            "UNKNOWN_OOD": 59,
+            "UNUSUAL_BEHAVIOUR": 203,
+            "MALICIOUS": 5
+          },
+          "detection_origins": {
+            "uncertain_missing_context": 10,
+            "direct_ml": 858,
+            "session_context_inherited": 59
+          },
+          "top_triggered_gates": {
+            "NORMAL_TRAFFIC_GATE": 562,
+            "LOCAL_BASELINE_WARMING_UP": 352,
+            "LOCAL_BASELINE_DRIFT": 178,
+            "ISOLATION_FOREST_UNUSUAL_ONLY": 145,
+            "UNCERTAIN_OR_DISAGREEMENT_GATE": 81,
+            "SESSION_TEARDOWN_CONTINUATION": 59,
+            "SESSION_CONTEXT_INHERITED": 59,
+            "OOD_TRAFFIC_GATE": 48,
+            "ISOLATION_FOREST_NOVELTY": 39,
+            "NIC_SEGMENT_COALESCING_DETECTED": 33
+          },
+          "malicious_flow_ids": [
+            "flow-3a38c0adf9da-741",
+            "flow-933ff6e1e84b-202",
+            "flow-9d58822c9775-191",
+            "flow-bd9c5f61ffa3-183",
+            "flow-c6279b4f0d15-265"
+          ],
+          "perf": {
+            "elapsed_sec": 2.272,
+            "flows_per_sec": 408.09,
+            "latency_p50_ms": 2.493,
+            "latency_p95_ms": 3.0371,
+            "latency_p99_ms": 3.0981
+          }
+        },
+        "after_remediation": {
+          "bundle_version": "2.0.0-cse2018-l3-003",
+          "total_flows": 927,
+          "excluded": 0,
+          "verdict_counts": {
+            "UNCERTAIN_REVIEW": 87,
+            "NORMAL": 573,
+            "UNKNOWN_OOD": 59,
+            "UNUSUAL_BEHAVIOUR": 203,
+            "MALICIOUS": 5
+          },
+          "detection_origins": {
+            "uncertain_missing_context": 10,
+            "direct_ml": 858,
+            "session_context_inherited": 59
+          },
+          "top_triggered_gates": {
+            "NORMAL_TRAFFIC_GATE": 562,
+            "LOCAL_BASELINE_WARMING_UP": 352,
+            "LOCAL_BASELINE_DRIFT": 178,
+            "ISOLATION_FOREST_UNUSUAL_ONLY": 145,
+            "UNCERTAIN_OR_DISAGREEMENT_GATE": 81,
+            "SESSION_TEARDOWN_CONTINUATION": 59,
+            "SESSION_CONTEXT_INHERITED": 59,
+            "OOD_TRAFFIC_GATE": 48,
+            "ISOLATION_FOREST_NOVELTY": 39,
+            "NIC_SEGMENT_COALESCING_DETECTED": 33
+          },
+          "malicious_flow_ids": [
+            "flow-3a38c0adf9da-741",
+            "flow-933ff6e1e84b-202",
+            "flow-9d58822c9775-191",
+            "flow-bd9c5f61ffa3-183",
+            "flow-c6279b4f0d15-265"
+          ],
+          "perf": {
+            "elapsed_sec": 2.293,
+            "flows_per_sec": 404.27,
+            "latency_p50_ms": 2.5053,
+            "latency_p95_ms": 3.1879,
+            "latency_p99_ms": 3.2315
+          }
+        }
+      },
+      "c004": {
+        "before_remediation": {
+          "bundle_version": "2.0.0-cse2018-l3-dos-004",
+          "total_flows": 927,
+          "excluded": 0,
+          "verdict_counts": {
+            "UNCERTAIN_REVIEW": 190,
+            "NORMAL": 579,
+            "UNKNOWN_OOD": 25,
+            "MALICIOUS": 41,
+            "UNUSUAL_BEHAVIOUR": 92
+          },
+          "detection_origins": {
+            "uncertain_missing_context": 10,
+            "direct_ml": 858,
+            "session_context_inherited": 59
+          },
+          "top_triggered_gates": {
+            "NORMAL_TRAFFIC_GATE": 567,
+            "LOCAL_BASELINE_WARMING_UP": 362,
+            "LOCAL_BASELINE_DRIFT": 181,
+            "UNCERTAIN_OR_DISAGREEMENT_GATE": 165,
+            "SUPERVISED_MALICIOUS_CONSENSUS": 82,
+            "ATTACK_CATEGORY_AMBIGUOUS": 82,
+            "SESSION_TEARDOWN_CONTINUATION": 56,
+            "SESSION_CONTEXT_INHERITED": 56,
+            "OOD_TRAFFIC_GATE": 25,
+            "ISOLATION_FOREST_NOVELTY": 24
+          },
+          "malicious_flow_ids": [
+            "flow-0d41d8001408-685",
+            "flow-1ad4155a5960-7",
+            "flow-2d062bfc04e1-19",
+            "flow-326b4fc2093a-508",
+            "flow-36826b6aae64-773",
+            "flow-397b848dc3b9-63",
+            "flow-4d1ef00fb1ae-165",
+            "flow-503b7586c481-108",
+            "flow-586465e36701-379",
+            "flow-59f88f4f8cf2-359",
+            "flow-6b550f840d94-204",
+            "flow-72484255bc5a-690",
+            "flow-7e8eefa6b491-31",
+            "flow-8ac96772b5c4-28",
+            "flow-8b7e328a9577-870",
+            "flow-8ce2b92d1e94-150",
+            "flow-8d302ac068f4-525",
+            "flow-8e70b0bf7913-701",
+            "flow-933ff6e1e84b-202",
+            "flow-9d58822c9775-191",
+            "flow-9fe3aee5fcfc-927",
+            "flow-a0d1bb043972-184",
+            "flow-a9eadea20119-455",
+            "flow-aa2e1729c5eb-738",
+            "flow-ab40cdd4c77f-732",
+            "flow-ae9f1cc38d60-673",
+            "flow-b54042b08516-339",
+            "flow-b60d58938a7d-157",
+            "flow-b721547faa4d-874",
+            "flow-c06c6bb61703-17",
+            "flow-c6279b4f0d15-265",
+            "flow-c6391b81ebc1-918",
+            "flow-c99cd6360528-238",
+            "flow-cc83eaf2b3fb-360",
+            "flow-da73f2e361d6-423",
+            "flow-dcfea68f887e-580",
+            "flow-de399b48dba9-626",
+            "flow-e6dcc4d97765-116",
+            "flow-f13ec39c05e6-524",
+            "flow-f4c3814f6565-739",
+            "flow-f7e3422cbe11-247"
+          ],
+          "perf": {
+            "elapsed_sec": 2.067,
+            "flows_per_sec": 448.48,
+            "latency_p50_ms": 2.1875,
+            "latency_p95_ms": 2.8783,
+            "latency_p99_ms": 2.9467
+          }
+        },
+        "after_remediation": {
+          "bundle_version": "2.0.0-cse2018-l3-dos-004",
+          "total_flows": 927,
+          "excluded": 0,
+          "verdict_counts": {
+            "UNCERTAIN_REVIEW": 200,
+            "NORMAL": 579,
+            "UNKNOWN_OOD": 37,
+            "MALICIOUS": 19,
+            "UNUSUAL_BEHAVIOUR": 92
+          },
+          "detection_origins": {
+            "uncertain_missing_context": 10,
+            "direct_ml": 858,
+            "session_context_inherited": 59
+          },
+          "top_triggered_gates": {
+            "NORMAL_TRAFFIC_GATE": 567,
+            "LOCAL_BASELINE_WARMING_UP": 362,
+            "LOCAL_BASELINE_DRIFT": 181,
+            "UNCERTAIN_OR_DISAGREEMENT_GATE": 175,
+            "SUPERVISED_MALICIOUS_CONSENSUS": 60,
+            "ATTACK_CATEGORY_AMBIGUOUS": 60,
+            "SESSION_TEARDOWN_CONTINUATION": 56,
+            "SESSION_CONTEXT_INHERITED": 56,
+            "NIC_SEGMENT_COALESCING_DETECTED": 44,
+            "OOD_TRAFFIC_GATE": 37
+          },
+          "malicious_flow_ids": [
+            "flow-1ad4155a5960-7",
+            "flow-503b7586c481-108",
+            "flow-586465e36701-379",
+            "flow-6b550f840d94-204",
+            "flow-72484255bc5a-690",
+            "flow-7e8eefa6b491-31",
+            "flow-8ac96772b5c4-28",
+            "flow-933ff6e1e84b-202",
+            "flow-9d58822c9775-191",
+            "flow-a0d1bb043972-184",
+            "flow-aa2e1729c5eb-738",
+            "flow-ab40cdd4c77f-732",
+            "flow-ae9f1cc38d60-673",
+            "flow-b721547faa4d-874",
+            "flow-c6279b4f0d15-265",
+            "flow-c6391b81ebc1-918",
+            "flow-da73f2e361d6-423",
+            "flow-de399b48dba9-626",
+            "flow-f4c3814f6565-739"
+          ],
+          "perf": {
+            "elapsed_sec": 2.033,
+            "flows_per_sec": 455.9,
+            "latency_p50_ms": 2.1851,
+            "latency_p95_ms": 2.7168,
+            "latency_p99_ms": 2.7715
+          }
+        }
+      },
+      "c005": {
+        "before_remediation": {
+          "bundle_version": "2.0.0-cse2018-l3-cal-005",
+          "total_flows": 927,
+          "excluded": 0,
+          "verdict_counts": {
+            "UNCERTAIN_REVIEW": 215,
+            "NORMAL": 579,
+            "UNKNOWN_OOD": 36,
+            "MALICIOUS": 6,
+            "UNUSUAL_BEHAVIOUR": 91
+          },
+          "detection_origins": {
+            "uncertain_missing_context": 10,
+            "direct_ml": 858,
+            "session_context_inherited": 59
+          },
+          "top_triggered_gates": {
+            "NORMAL_TRAFFIC_GATE": 567,
+            "LOCAL_BASELINE_WARMING_UP": 362,
+            "UNCERTAIN_OR_DISAGREEMENT_GATE": 198,
+            "LOCAL_BASELINE_DRIFT": 181,
+            "SESSION_TEARDOWN_CONTINUATION": 59,
+            "SESSION_CONTEXT_INHERITED": 59,
+            "SUPERVISED_MALICIOUS_CONSENSUS": 39,
+            "ATTACK_CATEGORY_AMBIGUOUS": 39,
+            "OOD_TRAFFIC_GATE": 36,
+            "ISOLATION_FOREST_NOVELTY": 35
+          },
+          "malicious_flow_ids": [
+            "flow-3360285520f6-137",
+            "flow-3a38c0adf9da-741",
+            "flow-6b550f840d94-204",
+            "flow-8ce2b92d1e94-150",
+            "flow-bd9c5f61ffa3-183",
+            "flow-f4c3814f6565-739"
+          ],
+          "perf": {
+            "elapsed_sec": 2.175,
+            "flows_per_sec": 426.15,
+            "latency_p50_ms": 2.5449,
+            "latency_p95_ms": 2.6805,
+            "latency_p99_ms": 2.6888
+          }
+        },
+        "after_remediation": {
+          "bundle_version": "2.0.0-cse2018-l3-cal-005",
+          "total_flows": 927,
+          "excluded": 0,
+          "verdict_counts": {
+            "UNCERTAIN_REVIEW": 215,
+            "NORMAL": 579,
+            "UNKNOWN_OOD": 36,
+            "MALICIOUS": 6,
+            "UNUSUAL_BEHAVIOUR": 91
+          },
+          "detection_origins": {
+            "uncertain_missing_context": 10,
+            "direct_ml": 858,
+            "session_context_inherited": 59
+          },
+          "top_triggered_gates": {
+            "NORMAL_TRAFFIC_GATE": 567,
+            "LOCAL_BASELINE_WARMING_UP": 362,
+            "UNCERTAIN_OR_DISAGREEMENT_GATE": 198,
+            "LOCAL_BASELINE_DRIFT": 181,
+            "SESSION_TEARDOWN_CONTINUATION": 59,
+            "SESSION_CONTEXT_INHERITED": 59,
+            "SUPERVISED_MALICIOUS_CONSENSUS": 39,
+            "ATTACK_CATEGORY_AMBIGUOUS": 39,
+            "OOD_TRAFFIC_GATE": 36,
+            "ISOLATION_FOREST_NOVELTY": 35
+          },
+          "malicious_flow_ids": [
+            "flow-3360285520f6-137",
+            "flow-3a38c0adf9da-741",
+            "flow-6b550f840d94-204",
+            "flow-8ce2b92d1e94-150",
+            "flow-bd9c5f61ffa3-183",
+            "flow-f4c3814f6565-739"
+          ],
+          "perf": {
+            "elapsed_sec": 1.967,
+            "flows_per_sec": 471.37,
+            "latency_p50_ms": 2.1709,
+            "latency_p95_ms": 2.633,
+            "latency_p99_ms": 2.6707
+          }
+        }
+      },
+      "c006": {
+        "before_remediation": {
+          "bundle_version": "2.0.0-cse2018-l3-cal-006",
+          "total_flows": 927,
+          "excluded": 0,
+          "verdict_counts": {
+            "UNCERTAIN_REVIEW": 62,
+            "NORMAL": 692,
+            "UNKNOWN_OOD": 37,
+            "UNUSUAL_BEHAVIOUR": 136
+          },
+          "detection_origins": {
+            "uncertain_missing_context": 10,
+            "direct_ml": 858,
+            "session_context_inherited": 59
+          },
+          "top_triggered_gates": {
+            "NORMAL_TRAFFIC_GATE": 687,
+            "LOCAL_BASELINE_WARMING_UP": 477,
+            "LOCAL_BASELINE_DRIFT": 178,
+            "SESSION_TEARDOWN_CONTINUATION": 59,
+            "SESSION_CONTEXT_INHERITED": 59,
+            "UNCERTAIN_OR_DISAGREEMENT_GATE": 51,
+            "OOD_TRAFFIC_GATE": 37,
+            "ISOLATION_FOREST_NOVELTY": 36,
+            "NIC_SEGMENT_COALESCING_DETECTED": 34,
+            "MISSING_SESSION_CONTEXT_UNCERTAIN": 10
+          },
+          "malicious_flow_ids": [],
+          "perf": {
+            "elapsed_sec": 3.663,
+            "flows_per_sec": 253.08,
+            "latency_p50_ms": 3.695,
+            "latency_p95_ms": 5.4192,
+            "latency_p99_ms": 5.6357
+          }
+        },
+        "after_remediation": {
+          "bundle_version": "2.0.0-cse2018-l3-cal-006",
+          "total_flows": 927,
+          "excluded": 0,
+          "verdict_counts": {
+            "UNCERTAIN_REVIEW": 62,
+            "NORMAL": 692,
+            "UNKNOWN_OOD": 37,
+            "UNUSUAL_BEHAVIOUR": 136
+          },
+          "detection_origins": {
+            "uncertain_missing_context": 10,
+            "direct_ml": 858,
+            "session_context_inherited": 59
+          },
+          "top_triggered_gates": {
+            "NORMAL_TRAFFIC_GATE": 687,
+            "LOCAL_BASELINE_WARMING_UP": 477,
+            "LOCAL_BASELINE_DRIFT": 178,
+            "SESSION_TEARDOWN_CONTINUATION": 59,
+            "SESSION_CONTEXT_INHERITED": 59,
+            "UNCERTAIN_OR_DISAGREEMENT_GATE": 51,
+            "OOD_TRAFFIC_GATE": 37,
+            "ISOLATION_FOREST_NOVELTY": 36,
+            "NIC_SEGMENT_COALESCING_DETECTED": 34,
+            "MISSING_SESSION_CONTEXT_UNCERTAIN": 10
+          },
+          "malicious_flow_ids": [],
+          "perf": {
+            "elapsed_sec": 3.683,
+            "flows_per_sec": 251.69,
+            "latency_p50_ms": 3.8006,
+            "latency_p95_ms": 5.3344,
+            "latency_p99_ms": 5.5268
+          }
+        }
+      }
+    },
+    "after_remediation_malicious_agreement": {
+      "counts": {
+        "c003": 5,
+        "c004": 19,
+        "c005": 6,
+        "c006": 0
+      },
+      "intersection_all_4": 0,
+      "c004_vs_c006_overlap": 0
+    }
+  },
+  "candidates_offline": {
+    "test_npz_total": 11383,
+    "test_npz_class_support": {
+      "NORMAL": 3045,
+      "BOTNET": 2976,
+      "DOS_DDOS": 5320,
+      "WEB_ATTACK": 30,
+      "BRUTE_FORCE": 12
+    },
+    "test_npz_original_support": {
+      "Benign": 3045,
+      "Bot": 2976,
+      "DoS attacks-GoldenEye": 4134,
+      "DoS attacks-Slowloris": 1186,
+      "Brute Force -Web": 30,
+      "FTP-BruteForce": 12
+    },
+    "unknown_ood_total": 21,
+    "unknown_ood_original_labels": {
+      "Infilteration": 21
+    },
+    "unverified_taxonomies": [
+      "PORT_SCAN (0 support across train/val/test)",
+      "unseen_host_slowloris (single host in dataset)"
+    ],
+    "candidates": {
+      "c003": {
+        "bundle_dir": "candidate_003_cse2018_l3",
+        "bundle_version": "2.0.0-cse2018-l3-003",
+        "calibration_status": {
+          "rf_binary": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          },
+          "xgb_binary": {
+            "calibrated": true,
+            "method": "sigmoid",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "sigmoid",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          },
+          "rf_multiclass": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          },
+          "xgb_multiclass": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          }
+        },
+        "attack_threshold": 0.3,
+        "xgb_binary_test": {
+          "precision": 0.996735,
+          "recall": 0.915447,
+          "f1": 0.954364,
+          "fpr": 0.00821,
+          "roc_auc": 0.988769,
+          "pr_auc": 0.996307,
+          "brier_score": 0.057618,
+          "ece": 0.063507,
+          "tp": 7633,
+          "fp": 25,
+          "fn": 705,
+          "tn": 3020
+        },
+        "rf_binary_test": {
+          "precision": 0.995348,
+          "recall": 0.923843,
+          "f1": 0.958263,
+          "fpr": 0.011823,
+          "roc_auc": 0.995699,
+          "pr_auc": 0.998223,
+          "brier_score": 0.051451,
+          "ece": 0.060811,
+          "tp": 7703,
+          "fp": 36,
+          "fn": 635,
+          "tn": 3009
+        },
+        "ensemble_binary_brier": 0.053716,
+        "ensemble_binary_ece": 0.062464,
+        "multiclass_xgb_macro_f1": 0.901789,
+        "multiclass_xgb_per_class": {
+          "NORMAL": {
+            "support": 3045,
+            "precision": 0.731056,
+            "recall": 0.99803,
+            "f1": 0.843932,
+            "roc_auc_ovr": 0.988042,
+            "pr_auc_ovr": 0.96405
+          },
+          "DOS_DDOS": {
+            "support": 5320,
+            "precision": 1.0,
+            "recall": 0.791541,
+            "f1": 0.883643,
+            "roc_auc_ovr": 0.971468,
+            "pr_auc_ovr": 0.97096
+          },
+          "PORT_SCAN": {
+            "support": 0,
+            "precision": null,
+            "recall": null,
+            "f1": null,
+            "roc_auc_ovr": null,
+            "pr_auc_ovr": null
+          },
+          "BRUTE_FORCE": {
+            "support": 12,
+            "precision": 0.666667,
+            "recall": 1.0,
+            "f1": 0.8,
+            "roc_auc_ovr": 0.999912,
+            "pr_auc_ovr": 0.917201
+          },
+          "BOTNET": {
+            "support": 2976,
+            "precision": 0.999663,
+            "recall": 0.996976,
+            "f1": 0.998318,
+            "roc_auc_ovr": 0.998897,
+            "pr_auc_ovr": 0.998511
+          },
+          "WEB_ATTACK": {
+            "support": 30,
+            "precision": 1.0,
+            "recall": 0.966667,
+            "f1": 0.983051,
+            "roc_auc_ovr": 0.999982,
+            "pr_auc_ovr": 0.994444
+          }
+        },
+        "operational_decision_engine": {
+          "scenario_name": "c003_test_npz",
+          "total_flows": 11383,
+          "positive_support": 8338,
+          "negative_support": 3045,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 7385,
+          "tp_direct_ml": 7385,
+          "tp_session_inherited": 0,
+          "fp_resolved": 14,
+          "fn_normal_verdict": 602,
+          "tn_resolved": 1849,
+          "tn_direct": 1849,
+          "tn_session_inherited": 0,
+          "uncertain_on_positive": 132,
+          "ood_on_positive": 187,
+          "unusual_on_positive": 32,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 55,
+          "ood_on_negative": 253,
+          "unusual_on_negative": 874,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 9850,
+          "conventional_excluded_abstain_count": 1533,
+          "conventional_precision": 0.998108,
+          "conventional_recall": 0.924628,
+          "conventional_f1": 0.959964,
+          "conventional_fpr": 0.007515,
+          "operational_fn_total": 953,
+          "operational_precision": 0.998108,
+          "operational_recall": 0.885704,
+          "operational_f1": 0.938553,
+          "operational_fpr": 0.004598,
+          "direct_ml_recall": 0.885704,
+          "direct_ml_precision": 0.998108,
+          "direct_ml_f1": 0.938553,
+          "session_inherited_share_of_tp": 0.0,
+          "negative_non_normal_abstain": 1182,
+          "negative_exact_normal_rate": 0.607225,
+          "negative_non_normal_rate": 0.388177,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 1849,
+              "UNCERTAIN_REVIEW": 55,
+              "UNKNOWN_OOD": 253,
+              "UNUSUAL_BEHAVIOUR": 874,
+              "MALICIOUS": 14
+            },
+            "BOTNET": {
+              "MALICIOUS": 2960,
+              "UNKNOWN_OOD": 10,
+              "NORMAL": 6
+            },
+            "DOS_DDOS": {
+              "MALICIOUS": 4396,
+              "UNKNOWN_OOD": 177,
+              "NORMAL": 596,
+              "UNCERTAIN_REVIEW": 119,
+              "UNUSUAL_BEHAVIOUR": 32
+            },
+            "WEB_ATTACK": {
+              "MALICIOUS": 17,
+              "UNCERTAIN_REVIEW": 13
+            },
+            "BRUTE_FORCE": {
+              "MALICIOUS": 12
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 11383
+          },
+          "session_context_counts": {
+            "direct": 11383
+          },
+          "category_exact_tp": 7238
+        },
+        "unknown_ood_21_verdicts": {
+          "UNKNOWN_OOD": 2,
+          "NORMAL": 14,
+          "UNUSUAL_BEHAVIOUR": 5
+        },
+        "raw_inference_flows_per_sec": 4177.14,
+        "batch_latency_p50_ms": 1.5461,
+        "batch_latency_p95_ms": 1.8249,
+        "batch_latency_p99_ms": 2.2186,
+        "process_mem_mb": {
+          "working_set_mb": 409.57,
+          "peak_working_set_mb": 409.57,
+          "private_mb": 1075.95
+        }
+      },
+      "c004": {
+        "bundle_dir": "candidate_004_cse2018_l3_dos",
+        "bundle_version": "2.0.0-cse2018-l3-dos-004",
+        "calibration_status": {
+          "rf_binary": {
+            "calibrated": false,
+            "method": "uncalibrated_fallback",
+            "estimator_type": "RandomForestClassifier",
+            "requested_method": "none",
+            "fallback_used": false,
+            "report": {
+              "selected_method": "none",
+              "is_calibrated": false,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          },
+          "xgb_binary": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          },
+          "rf_multiclass": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          },
+          "xgb_multiclass": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          }
+        },
+        "attack_threshold": 0.22,
+        "xgb_binary_test": {
+          "precision": 0.997591,
+          "recall": 0.943512,
+          "f1": 0.969798,
+          "fpr": 0.00624,
+          "roc_auc": 0.989924,
+          "pr_auc": 0.995401,
+          "brier_score": 0.040605,
+          "ece": 0.034047,
+          "tp": 7867,
+          "fp": 19,
+          "fn": 471,
+          "tn": 3026
+        },
+        "rf_binary_test": {
+          "precision": 0.998729,
+          "recall": 0.942312,
+          "f1": 0.969701,
+          "fpr": 0.003284,
+          "roc_auc": 0.985079,
+          "pr_auc": 0.992823,
+          "brier_score": 0.043377,
+          "ece": 0.05053,
+          "tp": 7857,
+          "fp": 10,
+          "fn": 481,
+          "tn": 3035
+        },
+        "ensemble_binary_brier": 0.041029,
+        "ensemble_binary_ece": 0.042155,
+        "multiclass_xgb_macro_f1": 0.955745,
+        "multiclass_xgb_per_class": {
+          "NORMAL": {
+            "support": 3045,
+            "precision": 0.844617,
+            "recall": 0.999672,
+            "f1": 0.915626,
+            "roc_auc_ovr": 0.99862,
+            "pr_auc_ovr": 0.996502
+          },
+          "DOS_DDOS": {
+            "support": 5320,
+            "precision": 0.994998,
+            "recall": 0.897368,
+            "f1": 0.943665,
+            "roc_auc_ovr": 0.984524,
+            "pr_auc_ovr": 0.983915
+          },
+          "PORT_SCAN": {
+            "support": 0,
+            "precision": null,
+            "recall": null,
+            "f1": null,
+            "roc_auc_ovr": null,
+            "pr_auc_ovr": null
+          },
+          "BRUTE_FORCE": {
+            "support": 12,
+            "precision": 0.923077,
+            "recall": 1.0,
+            "f1": 0.96,
+            "roc_auc_ovr": 0.999941,
+            "pr_auc_ovr": 0.948718
+          },
+          "BOTNET": {
+            "support": 2976,
+            "precision": 1.0,
+            "recall": 0.987903,
+            "f1": 0.993915,
+            "roc_auc_ovr": 0.998864,
+            "pr_auc_ovr": 0.998509
+          },
+          "WEB_ATTACK": {
+            "support": 30,
+            "precision": 1.0,
+            "recall": 0.933333,
+            "f1": 0.965517,
+            "roc_auc_ovr": 0.999448,
+            "pr_auc_ovr": 0.949257
+          }
+        },
+        "operational_decision_engine": {
+          "scenario_name": "c004_test_npz",
+          "total_flows": 11383,
+          "positive_support": 8338,
+          "negative_support": 3045,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 7795,
+          "tp_direct_ml": 7795,
+          "tp_session_inherited": 0,
+          "fp_resolved": 11,
+          "fn_normal_verdict": 262,
+          "tn_resolved": 2676,
+          "tn_direct": 2676,
+          "tn_session_inherited": 0,
+          "uncertain_on_positive": 241,
+          "ood_on_positive": 40,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 103,
+          "ood_on_negative": 243,
+          "unusual_on_negative": 12,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 10744,
+          "conventional_excluded_abstain_count": 639,
+          "conventional_precision": 0.998591,
+          "conventional_recall": 0.967482,
+          "conventional_f1": 0.98279,
+          "conventional_fpr": 0.004094,
+          "operational_fn_total": 543,
+          "operational_precision": 0.998591,
+          "operational_recall": 0.934876,
+          "operational_f1": 0.965684,
+          "operational_fpr": 0.003612,
+          "direct_ml_recall": 0.934876,
+          "direct_ml_precision": 0.998591,
+          "direct_ml_f1": 0.965684,
+          "session_inherited_share_of_tp": 0.0,
+          "negative_non_normal_abstain": 358,
+          "negative_exact_normal_rate": 0.878818,
+          "negative_non_normal_rate": 0.11757,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 2676,
+              "UNCERTAIN_REVIEW": 103,
+              "MALICIOUS": 11,
+              "UNKNOWN_OOD": 243,
+              "UNUSUAL_BEHAVIOUR": 12
+            },
+            "BOTNET": {
+              "MALICIOUS": 2938,
+              "UNKNOWN_OOD": 32,
+              "NORMAL": 6
+            },
+            "DOS_DDOS": {
+              "MALICIOUS": 4826,
+              "UNCERTAIN_REVIEW": 230,
+              "UNKNOWN_OOD": 8,
+              "NORMAL": 256
+            },
+            "WEB_ATTACK": {
+              "MALICIOUS": 19,
+              "UNCERTAIN_REVIEW": 11
+            },
+            "BRUTE_FORCE": {
+              "MALICIOUS": 12
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 11383
+          },
+          "session_context_counts": {
+            "direct": 11383
+          },
+          "category_exact_tp": 7657
+        },
+        "unknown_ood_21_verdicts": {
+          "UNKNOWN_OOD": 9,
+          "UNCERTAIN_REVIEW": 12
+        },
+        "raw_inference_flows_per_sec": 5075.31,
+        "batch_latency_p50_ms": 1.3063,
+        "batch_latency_p95_ms": 1.4658,
+        "batch_latency_p99_ms": 1.9162,
+        "process_mem_mb": {
+          "working_set_mb": 419.65,
+          "peak_working_set_mb": 412.51,
+          "private_mb": 1078.66
+        }
+      },
+      "c005": {
+        "bundle_dir": "candidate_005_cse2018_l3_cal",
+        "bundle_version": "2.0.0-cse2018-l3-cal-005",
+        "calibration_status": {
+          "rf_binary": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": null,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 1,
+            "fallback_used": false
+          },
+          "xgb_binary": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false
+          },
+          "rf_multiclass": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false
+          },
+          "xgb_multiclass": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": false,
+            "n_calibrated_folds": 3,
+            "fallback_used": false
+          }
+        },
+        "attack_threshold": 0.35,
+        "xgb_binary_test": {
+          "precision": 0.999483,
+          "recall": 0.926841,
+          "f1": 0.961792,
+          "fpr": 0.001314,
+          "roc_auc": 0.989924,
+          "pr_auc": 0.995401,
+          "brier_score": 0.040605,
+          "ece": 0.034047,
+          "tp": 7728,
+          "fp": 4,
+          "fn": 610,
+          "tn": 3041
+        },
+        "rf_binary_test": {
+          "precision": 0.998755,
+          "recall": 0.961981,
+          "f1": 0.980023,
+          "fpr": 0.003284,
+          "roc_auc": 0.983518,
+          "pr_auc": 0.991114,
+          "brier_score": 0.029809,
+          "ece": 0.034798,
+          "tp": 8021,
+          "fp": 10,
+          "fn": 317,
+          "tn": 3035
+        },
+        "ensemble_binary_brier": 0.032494,
+        "ensemble_binary_ece": 0.033756,
+        "multiclass_xgb_macro_f1": 0.955745,
+        "multiclass_xgb_per_class": {
+          "NORMAL": {
+            "support": 3045,
+            "precision": 0.844617,
+            "recall": 0.999672,
+            "f1": 0.915626,
+            "roc_auc_ovr": 0.99862,
+            "pr_auc_ovr": 0.996502
+          },
+          "DOS_DDOS": {
+            "support": 5320,
+            "precision": 0.994998,
+            "recall": 0.897368,
+            "f1": 0.943665,
+            "roc_auc_ovr": 0.984524,
+            "pr_auc_ovr": 0.983915
+          },
+          "PORT_SCAN": {
+            "support": 0,
+            "precision": null,
+            "recall": null,
+            "f1": null,
+            "roc_auc_ovr": null,
+            "pr_auc_ovr": null
+          },
+          "BRUTE_FORCE": {
+            "support": 12,
+            "precision": 0.923077,
+            "recall": 1.0,
+            "f1": 0.96,
+            "roc_auc_ovr": 0.999941,
+            "pr_auc_ovr": 0.948718
+          },
+          "BOTNET": {
+            "support": 2976,
+            "precision": 1.0,
+            "recall": 0.987903,
+            "f1": 0.993915,
+            "roc_auc_ovr": 0.998864,
+            "pr_auc_ovr": 0.998509
+          },
+          "WEB_ATTACK": {
+            "support": 30,
+            "precision": 1.0,
+            "recall": 0.933333,
+            "f1": 0.965517,
+            "roc_auc_ovr": 0.999448,
+            "pr_auc_ovr": 0.949257
+          }
+        },
+        "operational_decision_engine": {
+          "scenario_name": "c005_test_npz",
+          "total_flows": 11383,
+          "positive_support": 8338,
+          "negative_support": 3045,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 7694,
+          "tp_direct_ml": 7694,
+          "tp_session_inherited": 0,
+          "fp_resolved": 3,
+          "fn_normal_verdict": 262,
+          "tn_resolved": 2676,
+          "tn_direct": 2676,
+          "tn_session_inherited": 0,
+          "uncertain_on_positive": 370,
+          "ood_on_positive": 12,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 111,
+          "ood_on_negative": 243,
+          "unusual_on_negative": 12,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 10635,
+          "conventional_excluded_abstain_count": 748,
+          "conventional_precision": 0.99961,
+          "conventional_recall": 0.967069,
+          "conventional_f1": 0.98307,
+          "conventional_fpr": 0.00112,
+          "operational_fn_total": 644,
+          "operational_precision": 0.99961,
+          "operational_recall": 0.922763,
+          "operational_f1": 0.959651,
+          "operational_fpr": 0.000985,
+          "direct_ml_recall": 0.922763,
+          "direct_ml_precision": 0.99961,
+          "direct_ml_f1": 0.959651,
+          "session_inherited_share_of_tp": 0.0,
+          "negative_non_normal_abstain": 366,
+          "negative_exact_normal_rate": 0.878818,
+          "negative_non_normal_rate": 0.120197,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 2676,
+              "UNCERTAIN_REVIEW": 111,
+              "MALICIOUS": 3,
+              "UNKNOWN_OOD": 243,
+              "UNUSUAL_BEHAVIOUR": 12
+            },
+            "BOTNET": {
+              "MALICIOUS": 2966,
+              "UNKNOWN_OOD": 4,
+              "NORMAL": 6
+            },
+            "DOS_DDOS": {
+              "MALICIOUS": 4701,
+              "UNCERTAIN_REVIEW": 355,
+              "UNKNOWN_OOD": 8,
+              "NORMAL": 256
+            },
+            "WEB_ATTACK": {
+              "UNCERTAIN_REVIEW": 15,
+              "MALICIOUS": 15
+            },
+            "BRUTE_FORCE": {
+              "MALICIOUS": 12
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 11383
+          },
+          "session_context_counts": {
+            "direct": 11383
+          },
+          "category_exact_tp": 7650
+        },
+        "unknown_ood_21_verdicts": {
+          "UNKNOWN_OOD": 9,
+          "UNCERTAIN_REVIEW": 12
+        },
+        "raw_inference_flows_per_sec": 5193.86,
+        "batch_latency_p50_ms": 1.3101,
+        "batch_latency_p95_ms": 1.6989,
+        "batch_latency_p99_ms": 2.2067,
+        "process_mem_mb": {
+          "working_set_mb": 421.33,
+          "peak_working_set_mb": 413.93,
+          "private_mb": 1080.04
+        }
+      },
+      "c006": {
+        "bundle_dir": "candidate_006_cse2018_l3_cal",
+        "bundle_version": "2.0.0-cse2018-l3-cal-006",
+        "calibration_status": {
+          "rf_binary": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": true,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          },
+          "xgb_binary": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": true,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          },
+          "rf_multiclass": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": true,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          },
+          "xgb_multiclass": {
+            "calibrated": true,
+            "method": "isotonic",
+            "cv": 3,
+            "cv_shuffled": true,
+            "n_calibrated_folds": 3,
+            "fallback_used": false,
+            "report": {
+              "selected_method": "isotonic",
+              "is_calibrated": true,
+              "fallback_used": false,
+              "fallback_reason": null
+            }
+          }
+        },
+        "attack_threshold": 0.25,
+        "xgb_binary_test": {
+          "precision": 0.999741,
+          "recall": 0.926001,
+          "f1": 0.961459,
+          "fpr": 0.000657,
+          "roc_auc": 0.99485,
+          "pr_auc": 0.997716,
+          "brier_score": 0.051735,
+          "ece": 0.053555,
+          "tp": 7721,
+          "fp": 2,
+          "fn": 617,
+          "tn": 3043
+        },
+        "rf_binary_test": {
+          "precision": 0.998846,
+          "recall": 0.934517,
+          "f1": 0.965611,
+          "fpr": 0.002956,
+          "roc_auc": 0.982726,
+          "pr_auc": 0.991514,
+          "brier_score": 0.048748,
+          "ece": 0.052422,
+          "tp": 7792,
+          "fp": 9,
+          "fn": 546,
+          "tn": 3036
+        },
+        "ensemble_binary_brier": 0.050033,
+        "ensemble_binary_ece": 0.052988,
+        "multiclass_xgb_macro_f1": 0.933412,
+        "multiclass_xgb_per_class": {
+          "NORMAL": {
+            "support": 3045,
+            "precision": 0.829468,
+            "recall": 0.998358,
+            "f1": 0.90611,
+            "roc_auc_ovr": 0.987656,
+            "pr_auc_ovr": 0.959261
+          },
+          "DOS_DDOS": {
+            "support": 5320,
+            "precision": 1.0,
+            "recall": 0.884398,
+            "f1": 0.938653,
+            "roc_auc_ovr": 0.949318,
+            "pr_auc_ovr": 0.946412
+          },
+          "PORT_SCAN": {
+            "support": 0,
+            "precision": null,
+            "recall": null,
+            "f1": null,
+            "roc_auc_ovr": null,
+            "pr_auc_ovr": null
+          },
+          "BRUTE_FORCE": {
+            "support": 12,
+            "precision": 0.75,
+            "recall": 1.0,
+            "f1": 0.857143,
+            "roc_auc_ovr": 0.999912,
+            "pr_auc_ovr": 0.878312
+          },
+          "BOTNET": {
+            "support": 2976,
+            "precision": 1.0,
+            "recall": 0.996976,
+            "f1": 0.998486,
+            "roc_auc_ovr": 0.998991,
+            "pr_auc_ovr": 0.998511
+          },
+          "WEB_ATTACK": {
+            "support": 30,
+            "precision": 0.966667,
+            "recall": 0.966667,
+            "f1": 0.966667,
+            "roc_auc_ovr": 0.999997,
+            "pr_auc_ovr": 0.998925
+          }
+        },
+        "operational_decision_engine": {
+          "scenario_name": "c006_test_npz",
+          "total_flows": 11383,
+          "positive_support": 8338,
+          "negative_support": 3045,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 7675,
+          "tp_direct_ml": 7675,
+          "tp_session_inherited": 0,
+          "fp_resolved": 1,
+          "fn_normal_verdict": 476,
+          "tn_resolved": 2774,
+          "tn_direct": 2774,
+          "tn_session_inherited": 0,
+          "uncertain_on_positive": 164,
+          "ood_on_positive": 16,
+          "unusual_on_positive": 7,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 12,
+          "ood_on_negative": 243,
+          "unusual_on_negative": 15,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 10926,
+          "conventional_excluded_abstain_count": 457,
+          "conventional_precision": 0.99987,
+          "conventional_recall": 0.941602,
+          "conventional_f1": 0.969862,
+          "conventional_fpr": 0.00036,
+          "operational_fn_total": 663,
+          "operational_precision": 0.99987,
+          "operational_recall": 0.920485,
+          "operational_f1": 0.958537,
+          "operational_fpr": 0.000328,
+          "direct_ml_recall": 0.920485,
+          "direct_ml_precision": 0.99987,
+          "direct_ml_f1": 0.958537,
+          "session_inherited_share_of_tp": 0.0,
+          "negative_non_normal_abstain": 270,
+          "negative_exact_normal_rate": 0.911002,
+          "negative_non_normal_rate": 0.08867,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 2774,
+              "UNCERTAIN_REVIEW": 12,
+              "UNUSUAL_BEHAVIOUR": 15,
+              "UNKNOWN_OOD": 243,
+              "MALICIOUS": 1
+            },
+            "BOTNET": {
+              "MALICIOUS": 2962,
+              "UNKNOWN_OOD": 8,
+              "NORMAL": 6
+            },
+            "DOS_DDOS": {
+              "MALICIOUS": 4694,
+              "UNUSUAL_BEHAVIOUR": 7,
+              "NORMAL": 470,
+              "UNCERTAIN_REVIEW": 141,
+              "UNKNOWN_OOD": 8
+            },
+            "WEB_ATTACK": {
+              "UNCERTAIN_REVIEW": 23,
+              "MALICIOUS": 7
+            },
+            "BRUTE_FORCE": {
+              "MALICIOUS": 12
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 11383
+          },
+          "session_context_counts": {
+            "direct": 11383
+          },
+          "category_exact_tp": 7675
+        },
+        "unknown_ood_21_verdicts": {
+          "UNKNOWN_OOD": 9,
+          "NORMAL": 12
+        },
+        "raw_inference_flows_per_sec": 6283.9,
+        "batch_latency_p50_ms": 2.9183,
+        "batch_latency_p95_ms": 3.1889,
+        "batch_latency_p99_ms": 4.4238,
+        "process_mem_mb": {
+          "working_set_mb": 422.25,
+          "peak_working_set_mb": 415.11,
+          "private_mb": 1080.79
+        }
+      }
+    },
+    "adaptive_model_selection": {
+      "endpoint": {
+        "deterministic_3_runs": true,
+        "selected_profile_id": "candidate_006_cse2018_l3_cal",
+        "selected_bundle_version": "2.0.0-cse2018-l3-cal-006",
+        "reasons": [
+          "Adaptive policy selected 'candidate_006_cse2018_l3_cal' (2.0.0-cse2018-l3-cal-006) with score=91.32 for deployment_mode='endpoint'.",
+          "Canonical schema 2.0.0 with L3 IP total byte parity (l3_ip_total).",
+          "All 4 supervised estimators have multi-fold CV probability calibration.",
+          "Verified dataset provenance: 'cse_cic_ids2018_selective_pcap_l3_v2_dos'.",
+          "PORT_SCAN absent from multiclass training support (kept NOT VERIFIED).",
+          "Endpoint FPR protection rewards tight CV calibration (ECE=0.0017).",
+          "Bundle enforces OOD high-confidence and uncalibrated estimator guards."
+        ],
+        "candidate_scores": [
+          {
+            "profile_id": "candidate_006_cse2018_l3_cal",
+            "eligible": true,
+            "all_cal": true,
+            "cv_slots": 4,
+            "score": 91.317,
+            "threshold": 0.25
+          },
+          {
+            "profile_id": "candidate_003_cse2018_l3",
+            "eligible": true,
+            "all_cal": true,
+            "cv_slots": 4,
+            "score": 86.5335,
+            "threshold": 0.3
+          },
+          {
+            "profile_id": "candidate_005_cse2018_l3_cal",
+            "eligible": true,
+            "all_cal": true,
+            "cv_slots": 3,
+            "score": 82.9369,
+            "threshold": 0.35
+          },
+          {
+            "profile_id": "candidate_004_cse2018_l3_dos",
+            "eligible": true,
+            "all_cal": false,
+            "cv_slots": 3,
+            "score": -0.5631,
+            "threshold": 0.22
+          }
+        ]
+      },
+      "network_sensor": {
+        "deterministic_3_runs": true,
+        "selected_profile_id": "candidate_006_cse2018_l3_cal",
+        "selected_bundle_version": "2.0.0-cse2018-l3-cal-006",
+        "reasons": [
+          "Adaptive policy selected 'candidate_006_cse2018_l3_cal' (2.0.0-cse2018-l3-cal-006) with score=91.82 for deployment_mode='network_sensor'.",
+          "Canonical schema 2.0.0 with L3 IP total byte parity (l3_ip_total).",
+          "All 4 supervised estimators have multi-fold CV probability calibration.",
+          "Verified dataset provenance: 'cse_cic_ids2018_selective_pcap_l3_v2_dos'.",
+          "PORT_SCAN absent from multiclass training support (kept NOT VERIFIED)."
+        ],
+        "candidate_scores": [
+          {
+            "profile_id": "candidate_006_cse2018_l3_cal",
+            "eligible": true,
+            "all_cal": true,
+            "cv_slots": 4,
+            "score": 91.817,
+            "threshold": 0.25
+          },
+          {
+            "profile_id": "candidate_003_cse2018_l3",
+            "eligible": true,
+            "all_cal": true,
+            "cv_slots": 4,
+            "score": 88.5335,
+            "threshold": 0.3
+          },
+          {
+            "profile_id": "candidate_005_cse2018_l3_cal",
+            "eligible": true,
+            "all_cal": true,
+            "cv_slots": 3,
+            "score": 84.9369,
+            "threshold": 0.35
+          },
+          {
+            "profile_id": "candidate_004_cse2018_l3_dos",
+            "eligible": true,
+            "all_cal": false,
+            "cv_slots": 3,
+            "score": 26.9369,
+            "threshold": 0.22
+          }
+        ]
+      }
+    }
+  },
+  "pcaps": {
+    "normal_preattack_26a": {
+      "pcap": "Friday-02-03-2018_172.31.69.26a.pcap",
+      "total_flows": 3032,
+      "ground_truth_counts": {
+        "NORMAL": 3032
+      },
+      "candidates": {
+        "c003": {
+          "scenario_name": "normal_26a_c003",
+          "total_flows": 3032,
+          "positive_support": 0,
+          "negative_support": 3032,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 0,
+          "tp_direct_ml": 0,
+          "tp_session_inherited": 0,
+          "fp_resolved": 0,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 2000,
+          "tn_direct": 1772,
+          "tn_session_inherited": 228,
+          "uncertain_on_positive": 0,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 39,
+          "ood_on_negative": 387,
+          "unusual_on_negative": 606,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 2000,
+          "conventional_excluded_abstain_count": 1032,
+          "conventional_precision": null,
+          "conventional_recall": null,
+          "conventional_f1": null,
+          "conventional_fpr": 0.0,
+          "operational_fn_total": 0,
+          "operational_precision": null,
+          "operational_recall": null,
+          "operational_f1": null,
+          "operational_fpr": 0.0,
+          "direct_ml_recall": null,
+          "direct_ml_precision": null,
+          "direct_ml_f1": null,
+          "session_inherited_share_of_tp": null,
+          "negative_non_normal_abstain": 1032,
+          "negative_exact_normal_rate": 0.659631,
+          "negative_non_normal_rate": 0.340369,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 2000,
+              "UNUSUAL_BEHAVIOUR": 606,
+              "UNKNOWN_OOD": 387,
+              "UNCERTAIN_REVIEW": 39
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 2584,
+            "session_context_inherited": 447,
+            "uncertain_missing_context": 1
+          },
+          "session_context_counts": {
+            "direct": 2584,
+            "inherited_session": 447,
+            "missing_context_uncertain": 1
+          },
+          "category_exact_tp": 0,
+          "perf": {
+            "elapsed_sec": 6.788,
+            "flows_per_sec": 446.68,
+            "latency_p50_ms": 2.1682,
+            "latency_p95_ms": 2.7461,
+            "latency_p99_ms": 2.8083
+          }
+        },
+        "c004": {
+          "scenario_name": "normal_26a_c004",
+          "total_flows": 3032,
+          "positive_support": 0,
+          "negative_support": 3032,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 0,
+          "tp_direct_ml": 0,
+          "tp_session_inherited": 0,
+          "fp_resolved": 2,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 2303,
+          "tn_direct": 2115,
+          "tn_session_inherited": 188,
+          "uncertain_on_positive": 0,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 130,
+          "ood_on_negative": 385,
+          "unusual_on_negative": 212,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 2305,
+          "conventional_excluded_abstain_count": 727,
+          "conventional_precision": 0.0,
+          "conventional_recall": null,
+          "conventional_f1": null,
+          "conventional_fpr": 0.000868,
+          "operational_fn_total": 0,
+          "operational_precision": 0.0,
+          "operational_recall": null,
+          "operational_f1": null,
+          "operational_fpr": 0.00066,
+          "direct_ml_recall": null,
+          "direct_ml_precision": 0.0,
+          "direct_ml_f1": null,
+          "session_inherited_share_of_tp": null,
+          "negative_non_normal_abstain": 727,
+          "negative_exact_normal_rate": 0.759565,
+          "negative_non_normal_rate": 0.239776,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 2303,
+              "UNCERTAIN_REVIEW": 130,
+              "UNKNOWN_OOD": 385,
+              "UNUSUAL_BEHAVIOUR": 212,
+              "MALICIOUS": 2
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 2584,
+            "session_context_inherited": 447,
+            "uncertain_missing_context": 1
+          },
+          "session_context_counts": {
+            "direct": 2584,
+            "inherited_session": 445,
+            "missing_context_uncertain": 1,
+            "guarded_teardown_review": 2
+          },
+          "category_exact_tp": 0,
+          "perf": {
+            "elapsed_sec": 6.867,
+            "flows_per_sec": 441.5,
+            "latency_p50_ms": 2.2666,
+            "latency_p95_ms": 2.5702,
+            "latency_p99_ms": 2.6244
+          }
+        },
+        "c005": {
+          "scenario_name": "normal_26a_c005",
+          "total_flows": 3032,
+          "positive_support": 0,
+          "negative_support": 3032,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 0,
+          "tp_direct_ml": 0,
+          "tp_session_inherited": 0,
+          "fp_resolved": 2,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 2303,
+          "tn_direct": 2115,
+          "tn_session_inherited": 188,
+          "uncertain_on_positive": 0,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 130,
+          "ood_on_negative": 385,
+          "unusual_on_negative": 212,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 2305,
+          "conventional_excluded_abstain_count": 727,
+          "conventional_precision": 0.0,
+          "conventional_recall": null,
+          "conventional_f1": null,
+          "conventional_fpr": 0.000868,
+          "operational_fn_total": 0,
+          "operational_precision": 0.0,
+          "operational_recall": null,
+          "operational_f1": null,
+          "operational_fpr": 0.00066,
+          "direct_ml_recall": null,
+          "direct_ml_precision": 0.0,
+          "direct_ml_f1": null,
+          "session_inherited_share_of_tp": null,
+          "negative_non_normal_abstain": 727,
+          "negative_exact_normal_rate": 0.759565,
+          "negative_non_normal_rate": 0.239776,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 2303,
+              "UNCERTAIN_REVIEW": 130,
+              "UNKNOWN_OOD": 385,
+              "UNUSUAL_BEHAVIOUR": 212,
+              "MALICIOUS": 2
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 2584,
+            "session_context_inherited": 447,
+            "uncertain_missing_context": 1
+          },
+          "session_context_counts": {
+            "direct": 2584,
+            "inherited_session": 447,
+            "missing_context_uncertain": 1
+          },
+          "category_exact_tp": 0,
+          "perf": {
+            "elapsed_sec": 6.625,
+            "flows_per_sec": 457.63,
+            "latency_p50_ms": 2.206,
+            "latency_p95_ms": 2.4881,
+            "latency_p99_ms": 2.643
+          }
+        },
+        "c006": {
+          "scenario_name": "normal_26a_c006",
+          "total_flows": 3032,
+          "positive_support": 0,
+          "negative_support": 3032,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 0,
+          "tp_direct_ml": 0,
+          "tp_session_inherited": 0,
+          "fp_resolved": 0,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 2363,
+          "tn_direct": 2150,
+          "tn_session_inherited": 213,
+          "uncertain_on_positive": 0,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 33,
+          "ood_on_negative": 385,
+          "unusual_on_negative": 251,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 2363,
+          "conventional_excluded_abstain_count": 669,
+          "conventional_precision": null,
+          "conventional_recall": null,
+          "conventional_f1": null,
+          "conventional_fpr": 0.0,
+          "operational_fn_total": 0,
+          "operational_precision": null,
+          "operational_recall": null,
+          "operational_f1": null,
+          "operational_fpr": 0.0,
+          "direct_ml_recall": null,
+          "direct_ml_precision": null,
+          "direct_ml_f1": null,
+          "session_inherited_share_of_tp": null,
+          "negative_non_normal_abstain": 669,
+          "negative_exact_normal_rate": 0.779354,
+          "negative_non_normal_rate": 0.220646,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 2363,
+              "UNKNOWN_OOD": 385,
+              "UNUSUAL_BEHAVIOUR": 251,
+              "UNCERTAIN_REVIEW": 33
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 2584,
+            "session_context_inherited": 447,
+            "uncertain_missing_context": 1
+          },
+          "session_context_counts": {
+            "direct": 2584,
+            "inherited_session": 447,
+            "missing_context_uncertain": 1
+          },
+          "category_exact_tp": 0,
+          "perf": {
+            "elapsed_sec": 11.968,
+            "flows_per_sec": 253.34,
+            "latency_p50_ms": 3.9522,
+            "latency_p95_ms": 4.3524,
+            "latency_p99_ms": 4.5132
+          }
+        }
+      }
+    },
+    "botnet_host_29": {
+      "pcap": "Friday-02-03-2018_172.31.69.29.pcap",
+      "total_flows": 39898,
+      "ground_truth_counts": {
+        "NORMAL": 10097,
+        "BOTNET": 29801
+      },
+      "candidates": {
+        "c003": {
+          "scenario_name": "botnet_29_c003",
+          "total_flows": 39898,
+          "positive_support": 29801,
+          "negative_support": 10097,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 29728,
+          "tp_direct_ml": 14864,
+          "tp_session_inherited": 14864,
+          "fp_resolved": 2,
+          "fn_normal_verdict": 33,
+          "tn_resolved": 5816,
+          "tn_direct": 5420,
+          "tn_session_inherited": 396,
+          "uncertain_on_positive": 0,
+          "ood_on_positive": 40,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 187,
+          "ood_on_negative": 925,
+          "unusual_on_negative": 3167,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 35579,
+          "conventional_excluded_abstain_count": 4319,
+          "conventional_precision": 0.999933,
+          "conventional_recall": 0.998891,
+          "conventional_f1": 0.999412,
+          "conventional_fpr": 0.000344,
+          "operational_fn_total": 73,
+          "operational_precision": 0.999933,
+          "operational_recall": 0.99755,
+          "operational_f1": 0.99874,
+          "operational_fpr": 0.000198,
+          "direct_ml_recall": 0.498775,
+          "direct_ml_precision": 0.999865,
+          "direct_ml_f1": 0.665547,
+          "session_inherited_share_of_tp": 0.5,
+          "negative_non_normal_abstain": 4279,
+          "negative_exact_normal_rate": 0.576013,
+          "negative_non_normal_rate": 0.423789,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 5816,
+              "UNCERTAIN_REVIEW": 187,
+              "UNUSUAL_BEHAVIOUR": 3167,
+              "UNKNOWN_OOD": 925,
+              "MALICIOUS": 2
+            },
+            "BOTNET": {
+              "MALICIOUS": 29728,
+              "UNKNOWN_OOD": 40,
+              "NORMAL": 33
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 23916,
+            "session_context_inherited": 15941,
+            "uncertain_missing_context": 41
+          },
+          "session_context_counts": {
+            "direct": 23916,
+            "inherited_session": 15940,
+            "missing_context_uncertain": 32,
+            "expired_context_uncertain": 9,
+            "guarded_teardown_review": 1
+          },
+          "category_exact_tp": 29728,
+          "perf": {
+            "elapsed_sec": 89.296,
+            "flows_per_sec": 446.81,
+            "latency_p50_ms": 2.1501,
+            "latency_p95_ms": 2.5277,
+            "latency_p99_ms": 4.4823
+          }
+        },
+        "c004": {
+          "scenario_name": "botnet_29_c004",
+          "total_flows": 39898,
+          "positive_support": 29801,
+          "negative_support": 10097,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 29667,
+          "tp_direct_ml": 14835,
+          "tp_session_inherited": 14832,
+          "fp_resolved": 11,
+          "fn_normal_verdict": 33,
+          "tn_resolved": 7001,
+          "tn_direct": 6630,
+          "tn_session_inherited": 371,
+          "uncertain_on_positive": 3,
+          "ood_on_positive": 98,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 455,
+          "ood_on_negative": 921,
+          "unusual_on_negative": 1709,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 36712,
+          "conventional_excluded_abstain_count": 3186,
+          "conventional_precision": 0.999629,
+          "conventional_recall": 0.998889,
+          "conventional_f1": 0.999259,
+          "conventional_fpr": 0.001569,
+          "operational_fn_total": 134,
+          "operational_precision": 0.999629,
+          "operational_recall": 0.995504,
+          "operational_f1": 0.997562,
+          "operational_fpr": 0.001089,
+          "direct_ml_recall": 0.497802,
+          "direct_ml_precision": 0.999259,
+          "direct_ml_f1": 0.664546,
+          "session_inherited_share_of_tp": 0.499949,
+          "negative_non_normal_abstain": 3085,
+          "negative_exact_normal_rate": 0.693374,
+          "negative_non_normal_rate": 0.305536,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 7001,
+              "UNCERTAIN_REVIEW": 455,
+              "UNKNOWN_OOD": 921,
+              "UNUSUAL_BEHAVIOUR": 1709,
+              "MALICIOUS": 11
+            },
+            "BOTNET": {
+              "MALICIOUS": 29667,
+              "UNKNOWN_OOD": 98,
+              "UNCERTAIN_REVIEW": 3,
+              "NORMAL": 33
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 23916,
+            "session_context_inherited": 15941,
+            "uncertain_missing_context": 41
+          },
+          "session_context_counts": {
+            "direct": 23916,
+            "inherited_session": 15935,
+            "missing_context_uncertain": 32,
+            "expired_context_uncertain": 9,
+            "guarded_teardown_review": 6
+          },
+          "category_exact_tp": 29663,
+          "perf": {
+            "elapsed_sec": 81.903,
+            "flows_per_sec": 487.14,
+            "latency_p50_ms": 1.9007,
+            "latency_p95_ms": 2.3494,
+            "latency_p99_ms": 5.9941
+          }
+        },
+        "c005": {
+          "scenario_name": "botnet_29_c005",
+          "total_flows": 39898,
+          "positive_support": 29801,
+          "negative_support": 10097,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 29720,
+          "tp_direct_ml": 14876,
+          "tp_session_inherited": 14844,
+          "fp_resolved": 9,
+          "fn_normal_verdict": 33,
+          "tn_resolved": 7003,
+          "tn_direct": 6631,
+          "tn_session_inherited": 372,
+          "uncertain_on_positive": 34,
+          "ood_on_positive": 14,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 455,
+          "ood_on_negative": 921,
+          "unusual_on_negative": 1709,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 36765,
+          "conventional_excluded_abstain_count": 3133,
+          "conventional_precision": 0.999697,
+          "conventional_recall": 0.998891,
+          "conventional_f1": 0.999294,
+          "conventional_fpr": 0.001284,
+          "operational_fn_total": 81,
+          "operational_precision": 0.999697,
+          "operational_recall": 0.997282,
+          "operational_f1": 0.998488,
+          "operational_fpr": 0.000891,
+          "direct_ml_recall": 0.499178,
+          "direct_ml_precision": 0.999395,
+          "direct_ml_f1": 0.665801,
+          "session_inherited_share_of_tp": 0.499462,
+          "negative_non_normal_abstain": 3085,
+          "negative_exact_normal_rate": 0.693572,
+          "negative_non_normal_rate": 0.305536,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 7003,
+              "UNCERTAIN_REVIEW": 455,
+              "UNKNOWN_OOD": 921,
+              "UNUSUAL_BEHAVIOUR": 1709,
+              "MALICIOUS": 9
+            },
+            "BOTNET": {
+              "MALICIOUS": 29720,
+              "UNCERTAIN_REVIEW": 34,
+              "UNKNOWN_OOD": 14,
+              "NORMAL": 33
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 23916,
+            "session_context_inherited": 15941,
+            "uncertain_missing_context": 41
+          },
+          "session_context_counts": {
+            "direct": 23916,
+            "inherited_session": 15909,
+            "missing_context_uncertain": 32,
+            "expired_context_uncertain": 9,
+            "guarded_teardown_review": 32
+          },
+          "category_exact_tp": 29662,
+          "perf": {
+            "elapsed_sec": 81.668,
+            "flows_per_sec": 488.54,
+            "latency_p50_ms": 1.9118,
+            "latency_p95_ms": 2.3139,
+            "latency_p99_ms": 6.1925
+          }
+        },
+        "c006": {
+          "scenario_name": "botnet_29_c006",
+          "total_flows": 39898,
+          "positive_support": 29801,
+          "negative_support": 10097,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 29731,
+          "tp_direct_ml": 14866,
+          "tp_session_inherited": 14865,
+          "fp_resolved": 2,
+          "fn_normal_verdict": 18,
+          "tn_resolved": 7145,
+          "tn_direct": 6730,
+          "tn_session_inherited": 415,
+          "uncertain_on_positive": 3,
+          "ood_on_positive": 34,
+          "unusual_on_positive": 15,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 138,
+          "ood_on_negative": 921,
+          "unusual_on_negative": 1891,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 36896,
+          "conventional_excluded_abstain_count": 3002,
+          "conventional_precision": 0.999933,
+          "conventional_recall": 0.999395,
+          "conventional_f1": 0.999664,
+          "conventional_fpr": 0.00028,
+          "operational_fn_total": 70,
+          "operational_precision": 0.999933,
+          "operational_recall": 0.997651,
+          "operational_f1": 0.998791,
+          "operational_fpr": 0.000198,
+          "direct_ml_recall": 0.498842,
+          "direct_ml_precision": 0.999865,
+          "direct_ml_f1": 0.665607,
+          "session_inherited_share_of_tp": 0.499983,
+          "negative_non_normal_abstain": 2950,
+          "negative_exact_normal_rate": 0.707636,
+          "negative_non_normal_rate": 0.292166,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 7145,
+              "UNKNOWN_OOD": 921,
+              "UNUSUAL_BEHAVIOUR": 1891,
+              "UNCERTAIN_REVIEW": 138,
+              "MALICIOUS": 2
+            },
+            "BOTNET": {
+              "MALICIOUS": 29731,
+              "UNCERTAIN_REVIEW": 3,
+              "UNKNOWN_OOD": 34,
+              "NORMAL": 18,
+              "UNUSUAL_BEHAVIOUR": 15
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 23916,
+            "session_context_inherited": 15941,
+            "uncertain_missing_context": 41
+          },
+          "session_context_counts": {
+            "direct": 23916,
+            "inherited_session": 15940,
+            "missing_context_uncertain": 32,
+            "expired_context_uncertain": 9,
+            "guarded_teardown_review": 1
+          },
+          "category_exact_tp": 29731,
+          "perf": {
+            "elapsed_sec": 139.09,
+            "flows_per_sec": 286.85,
+            "latency_p50_ms": 3.4092,
+            "latency_p95_ms": 3.823,
+            "latency_p99_ms": 5.7427
+          }
+        }
+      }
+    },
+    "web_attack_28": {
+      "pcap": "Thursday-22-02-2018_UCAP172.31.69.28.pcap",
+      "total_flows": 3556,
+      "ground_truth_counts": {
+        "NORMAL": 3142,
+        "WEB_ATTACK": 414
+      },
+      "candidates": {
+        "c003": {
+          "scenario_name": "web_28_c003",
+          "total_flows": 3556,
+          "positive_support": 414,
+          "negative_support": 3142,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 326,
+          "tp_direct_ml": 188,
+          "tp_session_inherited": 138,
+          "fp_resolved": 8,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 1786,
+          "tn_direct": 1395,
+          "tn_session_inherited": 391,
+          "uncertain_on_positive": 88,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 59,
+          "ood_on_negative": 1194,
+          "unusual_on_negative": 95,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 2120,
+          "conventional_excluded_abstain_count": 1436,
+          "conventional_precision": 0.976048,
+          "conventional_recall": 1.0,
+          "conventional_f1": 0.987879,
+          "conventional_fpr": 0.004459,
+          "operational_fn_total": 88,
+          "operational_precision": 0.976048,
+          "operational_recall": 0.78744,
+          "operational_f1": 0.871658,
+          "operational_fpr": 0.002546,
+          "direct_ml_recall": 0.454106,
+          "direct_ml_precision": 0.959184,
+          "direct_ml_f1": 0.616393,
+          "session_inherited_share_of_tp": 0.423313,
+          "negative_non_normal_abstain": 1348,
+          "negative_exact_normal_rate": 0.568428,
+          "negative_non_normal_rate": 0.429026,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 1786,
+              "UNUSUAL_BEHAVIOUR": 95,
+              "UNKNOWN_OOD": 1194,
+              "UNCERTAIN_REVIEW": 59,
+              "MALICIOUS": 8
+            },
+            "WEB_ATTACK": {
+              "MALICIOUS": 326,
+              "UNCERTAIN_REVIEW": 88
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 2928,
+            "session_context_inherited": 621,
+            "uncertain_missing_context": 7
+          },
+          "session_context_counts": {
+            "direct": 2928,
+            "inherited_session": 572,
+            "guarded_teardown_review": 49,
+            "missing_context_uncertain": 7
+          },
+          "category_exact_tp": 318,
+          "perf": {
+            "elapsed_sec": 6.457,
+            "flows_per_sec": 550.71,
+            "latency_p50_ms": 1.7878,
+            "latency_p95_ms": 2.0538,
+            "latency_p99_ms": 2.0564
+          }
+        },
+        "c004": {
+          "scenario_name": "web_28_c004",
+          "total_flows": 3556,
+          "positive_support": 414,
+          "negative_support": 3142,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 338,
+          "tp_direct_ml": 197,
+          "tp_session_inherited": 141,
+          "fp_resolved": 10,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 1654,
+          "tn_direct": 1308,
+          "tn_session_inherited": 346,
+          "uncertain_on_positive": 76,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 137,
+          "ood_on_negative": 1194,
+          "unusual_on_negative": 147,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 2002,
+          "conventional_excluded_abstain_count": 1554,
+          "conventional_precision": 0.971264,
+          "conventional_recall": 1.0,
+          "conventional_f1": 0.985423,
+          "conventional_fpr": 0.00601,
+          "operational_fn_total": 76,
+          "operational_precision": 0.971264,
+          "operational_recall": 0.816425,
+          "operational_f1": 0.887139,
+          "operational_fpr": 0.003183,
+          "direct_ml_recall": 0.475845,
+          "direct_ml_precision": 0.951691,
+          "direct_ml_f1": 0.63446,
+          "session_inherited_share_of_tp": 0.41716,
+          "negative_non_normal_abstain": 1478,
+          "negative_exact_normal_rate": 0.526416,
+          "negative_non_normal_rate": 0.470401,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 1654,
+              "UNCERTAIN_REVIEW": 137,
+              "UNUSUAL_BEHAVIOUR": 147,
+              "UNKNOWN_OOD": 1194,
+              "MALICIOUS": 10
+            },
+            "WEB_ATTACK": {
+              "MALICIOUS": 338,
+              "UNCERTAIN_REVIEW": 76
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 2928,
+            "session_context_inherited": 621,
+            "uncertain_missing_context": 7
+          },
+          "session_context_counts": {
+            "direct": 2928,
+            "inherited_session": 568,
+            "guarded_teardown_review": 53,
+            "missing_context_uncertain": 7
+          },
+          "category_exact_tp": 320,
+          "perf": {
+            "elapsed_sec": 6.827,
+            "flows_per_sec": 520.87,
+            "latency_p50_ms": 1.9445,
+            "latency_p95_ms": 2.1281,
+            "latency_p99_ms": 2.1988
+          }
+        },
+        "c005": {
+          "scenario_name": "web_28_c005",
+          "total_flows": 3556,
+          "positive_support": 414,
+          "negative_support": 3142,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 306,
+          "tp_direct_ml": 154,
+          "tp_session_inherited": 152,
+          "fp_resolved": 7,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 1654,
+          "tn_direct": 1308,
+          "tn_session_inherited": 346,
+          "uncertain_on_positive": 108,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 140,
+          "ood_on_negative": 1194,
+          "unusual_on_negative": 147,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 1967,
+          "conventional_excluded_abstain_count": 1589,
+          "conventional_precision": 0.977636,
+          "conventional_recall": 1.0,
+          "conventional_f1": 0.988692,
+          "conventional_fpr": 0.004214,
+          "operational_fn_total": 108,
+          "operational_precision": 0.977636,
+          "operational_recall": 0.73913,
+          "operational_f1": 0.841815,
+          "operational_fpr": 0.002228,
+          "direct_ml_recall": 0.371981,
+          "direct_ml_precision": 0.956522,
+          "direct_ml_f1": 0.535653,
+          "session_inherited_share_of_tp": 0.496732,
+          "negative_non_normal_abstain": 1481,
+          "negative_exact_normal_rate": 0.526416,
+          "negative_non_normal_rate": 0.471356,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 1654,
+              "UNCERTAIN_REVIEW": 140,
+              "UNUSUAL_BEHAVIOUR": 147,
+              "UNKNOWN_OOD": 1194,
+              "MALICIOUS": 7
+            },
+            "WEB_ATTACK": {
+              "UNCERTAIN_REVIEW": 108,
+              "MALICIOUS": 306
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 2928,
+            "session_context_inherited": 621,
+            "uncertain_missing_context": 7
+          },
+          "session_context_counts": {
+            "direct": 2928,
+            "inherited_session": 621,
+            "missing_context_uncertain": 7
+          },
+          "category_exact_tp": 285,
+          "perf": {
+            "elapsed_sec": 7.198,
+            "flows_per_sec": 494.04,
+            "latency_p50_ms": 2.001,
+            "latency_p95_ms": 2.4575,
+            "latency_p99_ms": 3.0222
+          }
+        },
+        "c006": {
+          "scenario_name": "web_28_c006",
+          "total_flows": 3556,
+          "positive_support": 414,
+          "negative_support": 3142,
+          "ood_true_support": 0,
+          "excluded_total": 0,
+          "tp_total": 288,
+          "tp_direct_ml": 148,
+          "tp_session_inherited": 140,
+          "fp_resolved": 4,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 1676,
+          "tn_direct": 1320,
+          "tn_session_inherited": 356,
+          "uncertain_on_positive": 126,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 15,
+          "ood_on_negative": 1194,
+          "unusual_on_negative": 253,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 0,
+          "conventional_evaluated_count": 1968,
+          "conventional_excluded_abstain_count": 1588,
+          "conventional_precision": 0.986301,
+          "conventional_recall": 1.0,
+          "conventional_f1": 0.993103,
+          "conventional_fpr": 0.002381,
+          "operational_fn_total": 126,
+          "operational_precision": 0.986301,
+          "operational_recall": 0.695652,
+          "operational_f1": 0.815864,
+          "operational_fpr": 0.001273,
+          "direct_ml_recall": 0.357488,
+          "direct_ml_precision": 0.973684,
+          "direct_ml_f1": 0.522968,
+          "session_inherited_share_of_tp": 0.486111,
+          "negative_non_normal_abstain": 1462,
+          "negative_exact_normal_rate": 0.533418,
+          "negative_non_normal_rate": 0.465309,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 1676,
+              "UNUSUAL_BEHAVIOUR": 253,
+              "UNKNOWN_OOD": 1194,
+              "UNCERTAIN_REVIEW": 15,
+              "MALICIOUS": 4
+            },
+            "WEB_ATTACK": {
+              "UNCERTAIN_REVIEW": 126,
+              "MALICIOUS": 288
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 2928,
+            "session_context_inherited": 621,
+            "uncertain_missing_context": 7
+          },
+          "session_context_counts": {
+            "direct": 2928,
+            "inherited_session": 614,
+            "guarded_teardown_review": 7,
+            "missing_context_uncertain": 7
+          },
+          "category_exact_tp": 288,
+          "perf": {
+            "elapsed_sec": 13.038,
+            "flows_per_sec": 272.74,
+            "latency_p50_ms": 3.7292,
+            "latency_p95_ms": 3.8808,
+            "latency_p99_ms": 3.8865
+          }
+        }
+      }
+    },
+    "infiltration_ood_13": {
+      "pcap": "Thursday-01-03-2018_172.31.69.13_part2.pcap",
+      "total_flows": 50518,
+      "ground_truth_counts": {
+        "NORMAL": 50497,
+        "UNKNOWN_OOD": 21
+      },
+      "candidates": {
+        "c003": {
+          "scenario_name": "infil_13_c003",
+          "total_flows": 50518,
+          "positive_support": 0,
+          "negative_support": 50497,
+          "ood_true_support": 21,
+          "excluded_total": 0,
+          "tp_total": 0,
+          "tp_direct_ml": 0,
+          "tp_session_inherited": 0,
+          "fp_resolved": 60,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 1285,
+          "tn_direct": 1198,
+          "tn_session_inherited": 87,
+          "uncertain_on_positive": 0,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 172,
+          "ood_on_negative": 429,
+          "unusual_on_negative": 48551,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 21,
+          "conventional_evaluated_count": 1345,
+          "conventional_excluded_abstain_count": 49152,
+          "conventional_precision": 0.0,
+          "conventional_recall": null,
+          "conventional_f1": null,
+          "conventional_fpr": 0.04461,
+          "operational_fn_total": 0,
+          "operational_precision": 0.0,
+          "operational_recall": null,
+          "operational_f1": null,
+          "operational_fpr": 0.001188,
+          "direct_ml_recall": null,
+          "direct_ml_precision": 0.0,
+          "direct_ml_f1": null,
+          "session_inherited_share_of_tp": null,
+          "negative_non_normal_abstain": 49152,
+          "negative_exact_normal_rate": 0.025447,
+          "negative_non_normal_rate": 0.973365,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 1285,
+              "UNCERTAIN_REVIEW": 172,
+              "UNUSUAL_BEHAVIOUR": 48551,
+              "UNKNOWN_OOD": 429,
+              "MALICIOUS": 60
+            },
+            "UNKNOWN_OOD": {
+              "UNKNOWN_OOD": 2,
+              "NORMAL": 10,
+              "UNUSUAL_BEHAVIOUR": 9
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 50269,
+            "session_context_inherited": 248,
+            "uncertain_missing_context": 1
+          },
+          "session_context_counts": {
+            "direct": 50269,
+            "inherited_session": 240,
+            "guarded_teardown_review": 8,
+            "expired_context_uncertain": 1
+          },
+          "category_exact_tp": 0,
+          "perf": {
+            "elapsed_sec": 91.781,
+            "flows_per_sec": 550.42,
+            "latency_p50_ms": 1.722,
+            "latency_p95_ms": 2.119,
+            "latency_p99_ms": 3.9063
+          }
+        },
+        "c004": {
+          "scenario_name": "infil_13_c004",
+          "total_flows": 50518,
+          "positive_support": 0,
+          "negative_support": 50497,
+          "ood_true_support": 21,
+          "excluded_total": 0,
+          "tp_total": 0,
+          "tp_direct_ml": 0,
+          "tp_session_inherited": 0,
+          "fp_resolved": 1,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 5073,
+          "tn_direct": 5056,
+          "tn_session_inherited": 17,
+          "uncertain_on_positive": 0,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 196,
+          "ood_on_negative": 324,
+          "unusual_on_negative": 44903,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 21,
+          "conventional_evaluated_count": 5074,
+          "conventional_excluded_abstain_count": 45423,
+          "conventional_precision": 0.0,
+          "conventional_recall": null,
+          "conventional_f1": null,
+          "conventional_fpr": 0.000197,
+          "operational_fn_total": 0,
+          "operational_precision": 0.0,
+          "operational_recall": null,
+          "operational_f1": null,
+          "operational_fpr": 2e-05,
+          "direct_ml_recall": null,
+          "direct_ml_precision": 0.0,
+          "direct_ml_f1": null,
+          "session_inherited_share_of_tp": null,
+          "negative_non_normal_abstain": 45423,
+          "negative_exact_normal_rate": 0.100461,
+          "negative_non_normal_rate": 0.899519,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 5073,
+              "UNCERTAIN_REVIEW": 196,
+              "UNKNOWN_OOD": 324,
+              "UNUSUAL_BEHAVIOUR": 44903,
+              "MALICIOUS": 1
+            },
+            "UNKNOWN_OOD": {
+              "UNKNOWN_OOD": 9,
+              "UNCERTAIN_REVIEW": 12
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 50269,
+            "session_context_inherited": 248,
+            "uncertain_missing_context": 1
+          },
+          "session_context_counts": {
+            "direct": 50269,
+            "inherited_session": 248,
+            "expired_context_uncertain": 1
+          },
+          "category_exact_tp": 0,
+          "perf": {
+            "elapsed_sec": 118.385,
+            "flows_per_sec": 426.73,
+            "latency_p50_ms": 2.1921,
+            "latency_p95_ms": 2.8747,
+            "latency_p99_ms": 7.4952
+          }
+        },
+        "c005": {
+          "scenario_name": "infil_13_c005",
+          "total_flows": 50518,
+          "positive_support": 0,
+          "negative_support": 50497,
+          "ood_true_support": 21,
+          "excluded_total": 0,
+          "tp_total": 0,
+          "tp_direct_ml": 0,
+          "tp_session_inherited": 0,
+          "fp_resolved": 0,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 5073,
+          "tn_direct": 5056,
+          "tn_session_inherited": 17,
+          "uncertain_on_positive": 0,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 197,
+          "ood_on_negative": 324,
+          "unusual_on_negative": 44903,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 21,
+          "conventional_evaluated_count": 5073,
+          "conventional_excluded_abstain_count": 45424,
+          "conventional_precision": null,
+          "conventional_recall": null,
+          "conventional_f1": null,
+          "conventional_fpr": 0.0,
+          "operational_fn_total": 0,
+          "operational_precision": null,
+          "operational_recall": null,
+          "operational_f1": null,
+          "operational_fpr": 0.0,
+          "direct_ml_recall": null,
+          "direct_ml_precision": null,
+          "direct_ml_f1": null,
+          "session_inherited_share_of_tp": null,
+          "negative_non_normal_abstain": 45424,
+          "negative_exact_normal_rate": 0.100461,
+          "negative_non_normal_rate": 0.899539,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 5073,
+              "UNCERTAIN_REVIEW": 197,
+              "UNKNOWN_OOD": 324,
+              "UNUSUAL_BEHAVIOUR": 44903
+            },
+            "UNKNOWN_OOD": {
+              "UNKNOWN_OOD": 9,
+              "UNCERTAIN_REVIEW": 12
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 50269,
+            "session_context_inherited": 248,
+            "uncertain_missing_context": 1
+          },
+          "session_context_counts": {
+            "direct": 50269,
+            "inherited_session": 248,
+            "expired_context_uncertain": 1
+          },
+          "category_exact_tp": 0,
+          "perf": {
+            "elapsed_sec": 116.42,
+            "flows_per_sec": 433.93,
+            "latency_p50_ms": 2.1725,
+            "latency_p95_ms": 2.8337,
+            "latency_p99_ms": 7.3109
+          }
+        },
+        "c006": {
+          "scenario_name": "infil_13_c006",
+          "total_flows": 50518,
+          "positive_support": 0,
+          "negative_support": 50497,
+          "ood_true_support": 21,
+          "excluded_total": 0,
+          "tp_total": 0,
+          "tp_direct_ml": 0,
+          "tp_session_inherited": 0,
+          "fp_resolved": 0,
+          "fn_normal_verdict": 0,
+          "tn_resolved": 5086,
+          "tn_direct": 5065,
+          "tn_session_inherited": 21,
+          "uncertain_on_positive": 0,
+          "ood_on_positive": 0,
+          "unusual_on_positive": 0,
+          "excluded_on_positive": 0,
+          "uncertain_on_negative": 8,
+          "ood_on_negative": 324,
+          "unusual_on_negative": 45079,
+          "excluded_on_negative": 0,
+          "malicious_on_ood_true": 0,
+          "non_malicious_on_ood_true": 21,
+          "conventional_evaluated_count": 5086,
+          "conventional_excluded_abstain_count": 45411,
+          "conventional_precision": null,
+          "conventional_recall": null,
+          "conventional_f1": null,
+          "conventional_fpr": 0.0,
+          "operational_fn_total": 0,
+          "operational_precision": null,
+          "operational_recall": null,
+          "operational_f1": null,
+          "operational_fpr": 0.0,
+          "direct_ml_recall": null,
+          "direct_ml_precision": null,
+          "direct_ml_f1": null,
+          "session_inherited_share_of_tp": null,
+          "negative_non_normal_abstain": 45411,
+          "negative_exact_normal_rate": 0.100719,
+          "negative_non_normal_rate": 0.899281,
+          "verdict_by_true_label": {
+            "NORMAL": {
+              "NORMAL": 5086,
+              "UNKNOWN_OOD": 324,
+              "UNUSUAL_BEHAVIOUR": 45079,
+              "UNCERTAIN_REVIEW": 8
+            },
+            "UNKNOWN_OOD": {
+              "UNKNOWN_OOD": 9,
+              "UNUSUAL_BEHAVIOUR": 12
+            }
+          },
+          "detection_origin_counts": {
+            "direct_ml": 50269,
+            "session_context_inherited": 248,
+            "uncertain_missing_context": 1
+          },
+          "session_context_counts": {
+            "direct": 50269,
+            "inherited_session": 248,
+            "expired_context_uncertain": 1
+          },
+          "category_exact_tp": 0,
+          "perf": {
+            "elapsed_sec": 197.303,
+            "flows_per_sec": 256.04,
+            "latency_p50_ms": 3.7343,
+            "latency_p95_ms": 4.6599,
+            "latency_p99_ms": 7.6816
+          }
+        }
+      }
+    },
+    "dos_15_02_separated": {
+      "pcap": "Thursday-15-02-2018_UCAP172.31.69.25.pcap",
+      "total_flows": 57201,
+      "subgroup_counts": {
+        "NORMAL": 2063,
+        "DOS_GOLDENEYE": 40558,
+        "DOS_SLOWLORIS": 14580
+      },
+      "candidates": {
+        "c003": {
+          "subgroups": {
+            "DOS_GOLDENEYE": {
+              "scenario_name": "dos_c003_DOS_GOLDENEYE",
+              "total_flows": 40558,
+              "positive_support": 40558,
+              "negative_support": 0,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 33212,
+              "tp_direct_ml": 27770,
+              "tp_session_inherited": 5442,
+              "fp_resolved": 0,
+              "fn_normal_verdict": 0,
+              "tn_resolved": 0,
+              "tn_direct": 0,
+              "tn_session_inherited": 0,
+              "uncertain_on_positive": 7344,
+              "ood_on_positive": 2,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 0,
+              "ood_on_negative": 0,
+              "unusual_on_negative": 0,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 33212,
+              "conventional_excluded_abstain_count": 7346,
+              "conventional_precision": 1.0,
+              "conventional_recall": 1.0,
+              "conventional_f1": 1.0,
+              "conventional_fpr": null,
+              "operational_fn_total": 7346,
+              "operational_precision": 1.0,
+              "operational_recall": 0.818877,
+              "operational_f1": 0.90042,
+              "operational_fpr": null,
+              "direct_ml_recall": 0.684698,
+              "direct_ml_precision": 1.0,
+              "direct_ml_f1": 0.812844,
+              "session_inherited_share_of_tp": 0.163856,
+              "negative_non_normal_abstain": 0,
+              "negative_exact_normal_rate": null,
+              "negative_non_normal_rate": null,
+              "verdict_by_true_label": {
+                "DOS_DDOS": {
+                  "MALICIOUS": 33212,
+                  "UNCERTAIN_REVIEW": 7344,
+                  "UNKNOWN_OOD": 2
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 27772,
+                "session_context_inherited": 5442,
+                "uncertain_missing_context": 7344
+              },
+              "session_context_counts": {
+                "direct": 27772,
+                "inherited_session": 5442,
+                "expired_context_uncertain": 7344
+              },
+              "category_exact_tp": 33212
+            },
+            "DOS_SLOWLORIS": {
+              "scenario_name": "dos_c003_DOS_SLOWLORIS",
+              "total_flows": 14580,
+              "positive_support": 14580,
+              "negative_support": 0,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 1950,
+              "tp_direct_ml": 1916,
+              "tp_session_inherited": 34,
+              "fp_resolved": 0,
+              "fn_normal_verdict": 3192,
+              "tn_resolved": 0,
+              "tn_direct": 0,
+              "tn_session_inherited": 0,
+              "uncertain_on_positive": 6466,
+              "ood_on_positive": 2930,
+              "unusual_on_positive": 42,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 0,
+              "ood_on_negative": 0,
+              "unusual_on_negative": 0,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 5142,
+              "conventional_excluded_abstain_count": 9438,
+              "conventional_precision": 1.0,
+              "conventional_recall": 0.37923,
+              "conventional_f1": 0.549916,
+              "conventional_fpr": null,
+              "operational_fn_total": 12630,
+              "operational_precision": 1.0,
+              "operational_recall": 0.133745,
+              "operational_f1": 0.235935,
+              "operational_fpr": null,
+              "direct_ml_recall": 0.131413,
+              "direct_ml_precision": 1.0,
+              "direct_ml_f1": 0.232299,
+              "session_inherited_share_of_tp": 0.017436,
+              "negative_non_normal_abstain": 0,
+              "negative_exact_normal_rate": null,
+              "negative_non_normal_rate": null,
+              "verdict_by_true_label": {
+                "DOS_DDOS": {
+                  "UNCERTAIN_REVIEW": 6466,
+                  "NORMAL": 3192,
+                  "MALICIOUS": 1950,
+                  "UNKNOWN_OOD": 2930,
+                  "UNUSUAL_BEHAVIOUR": 42
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 13816,
+                "session_context_inherited": 764
+              },
+              "session_context_counts": {
+                "direct": 13816,
+                "inherited_session": 764
+              },
+              "category_exact_tp": 1773
+            },
+            "NORMAL": {
+              "scenario_name": "dos_c003_NORMAL",
+              "total_flows": 2063,
+              "positive_support": 0,
+              "negative_support": 2063,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 0,
+              "tp_direct_ml": 0,
+              "tp_session_inherited": 0,
+              "fp_resolved": 6,
+              "fn_normal_verdict": 0,
+              "tn_resolved": 1805,
+              "tn_direct": 1376,
+              "tn_session_inherited": 429,
+              "uncertain_on_positive": 0,
+              "ood_on_positive": 0,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 36,
+              "ood_on_negative": 36,
+              "unusual_on_negative": 180,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 1811,
+              "conventional_excluded_abstain_count": 252,
+              "conventional_precision": 0.0,
+              "conventional_recall": null,
+              "conventional_f1": null,
+              "conventional_fpr": 0.003313,
+              "operational_fn_total": 0,
+              "operational_precision": 0.0,
+              "operational_recall": null,
+              "operational_f1": null,
+              "operational_fpr": 0.002908,
+              "direct_ml_recall": null,
+              "direct_ml_precision": 0.0,
+              "direct_ml_f1": null,
+              "session_inherited_share_of_tp": null,
+              "negative_non_normal_abstain": 252,
+              "negative_exact_normal_rate": 0.874939,
+              "negative_non_normal_rate": 0.122152,
+              "verdict_by_true_label": {
+                "NORMAL": {
+                  "NORMAL": 1805,
+                  "UNCERTAIN_REVIEW": 36,
+                  "UNUSUAL_BEHAVIOUR": 180,
+                  "MALICIOUS": 6,
+                  "UNKNOWN_OOD": 36
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 1604,
+                "session_context_inherited": 452,
+                "uncertain_missing_context": 7
+              },
+              "session_context_counts": {
+                "direct": 1604,
+                "inherited_session": 452,
+                "expired_context_uncertain": 1,
+                "missing_context_uncertain": 6
+              },
+              "category_exact_tp": 0
+            }
+          },
+          "perf": {
+            "elapsed_sec": 105.797,
+            "flows_per_sec": 540.67,
+            "latency_p50_ms": 1.7769,
+            "latency_p95_ms": 2.0417,
+            "latency_p99_ms": 4.1596
+          }
+        },
+        "c004": {
+          "subgroups": {
+            "DOS_GOLDENEYE": {
+              "scenario_name": "dos_c004_DOS_GOLDENEYE",
+              "total_flows": 40558,
+              "positive_support": 40558,
+              "negative_support": 0,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 33214,
+              "tp_direct_ml": 27772,
+              "tp_session_inherited": 5442,
+              "fp_resolved": 0,
+              "fn_normal_verdict": 0,
+              "tn_resolved": 0,
+              "tn_direct": 0,
+              "tn_session_inherited": 0,
+              "uncertain_on_positive": 7344,
+              "ood_on_positive": 0,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 0,
+              "ood_on_negative": 0,
+              "unusual_on_negative": 0,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 33214,
+              "conventional_excluded_abstain_count": 7344,
+              "conventional_precision": 1.0,
+              "conventional_recall": 1.0,
+              "conventional_f1": 1.0,
+              "conventional_fpr": null,
+              "operational_fn_total": 7344,
+              "operational_precision": 1.0,
+              "operational_recall": 0.818926,
+              "operational_f1": 0.90045,
+              "operational_fpr": null,
+              "direct_ml_recall": 0.684748,
+              "direct_ml_precision": 1.0,
+              "direct_ml_f1": 0.812879,
+              "session_inherited_share_of_tp": 0.163847,
+              "negative_non_normal_abstain": 0,
+              "negative_exact_normal_rate": null,
+              "negative_non_normal_rate": null,
+              "verdict_by_true_label": {
+                "DOS_DDOS": {
+                  "MALICIOUS": 33214,
+                  "UNCERTAIN_REVIEW": 7344
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 27772,
+                "session_context_inherited": 5442,
+                "uncertain_missing_context": 7344
+              },
+              "session_context_counts": {
+                "direct": 27772,
+                "inherited_session": 5442,
+                "expired_context_uncertain": 7344
+              },
+              "category_exact_tp": 33214
+            },
+            "DOS_SLOWLORIS": {
+              "scenario_name": "dos_c004_DOS_SLOWLORIS",
+              "total_flows": 14580,
+              "positive_support": 14580,
+              "negative_support": 0,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 13326,
+              "tp_direct_ml": 13298,
+              "tp_session_inherited": 28,
+              "fp_resolved": 0,
+              "fn_normal_verdict": 771,
+              "tn_resolved": 0,
+              "tn_direct": 0,
+              "tn_session_inherited": 0,
+              "uncertain_on_positive": 473,
+              "ood_on_positive": 10,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 0,
+              "ood_on_negative": 0,
+              "unusual_on_negative": 0,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 14097,
+              "conventional_excluded_abstain_count": 483,
+              "conventional_precision": 1.0,
+              "conventional_recall": 0.945308,
+              "conventional_f1": 0.971885,
+              "conventional_fpr": null,
+              "operational_fn_total": 1254,
+              "operational_precision": 1.0,
+              "operational_recall": 0.913992,
+              "operational_f1": 0.955064,
+              "operational_fpr": null,
+              "direct_ml_recall": 0.912071,
+              "direct_ml_precision": 1.0,
+              "direct_ml_f1": 0.954014,
+              "session_inherited_share_of_tp": 0.002101,
+              "negative_non_normal_abstain": 0,
+              "negative_exact_normal_rate": null,
+              "negative_non_normal_rate": null,
+              "verdict_by_true_label": {
+                "DOS_DDOS": {
+                  "MALICIOUS": 13326,
+                  "UNCERTAIN_REVIEW": 473,
+                  "UNKNOWN_OOD": 10,
+                  "NORMAL": 771
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 13816,
+                "session_context_inherited": 764
+              },
+              "session_context_counts": {
+                "direct": 13816,
+                "guarded_teardown_review": 158,
+                "inherited_session": 606
+              },
+              "category_exact_tp": 13195
+            },
+            "NORMAL": {
+              "scenario_name": "dos_c004_NORMAL",
+              "total_flows": 2063,
+              "positive_support": 0,
+              "negative_support": 2063,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 0,
+              "tp_direct_ml": 0,
+              "tp_session_inherited": 0,
+              "fp_resolved": 7,
+              "fn_normal_verdict": 0,
+              "tn_resolved": 1780,
+              "tn_direct": 1398,
+              "tn_session_inherited": 382,
+              "uncertain_on_positive": 0,
+              "ood_on_positive": 0,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 125,
+              "ood_on_negative": 30,
+              "unusual_on_negative": 121,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 1787,
+              "conventional_excluded_abstain_count": 276,
+              "conventional_precision": 0.0,
+              "conventional_recall": null,
+              "conventional_f1": null,
+              "conventional_fpr": 0.003917,
+              "operational_fn_total": 0,
+              "operational_precision": 0.0,
+              "operational_recall": null,
+              "operational_f1": null,
+              "operational_fpr": 0.003393,
+              "direct_ml_recall": null,
+              "direct_ml_precision": 0.0,
+              "direct_ml_f1": null,
+              "session_inherited_share_of_tp": null,
+              "negative_non_normal_abstain": 276,
+              "negative_exact_normal_rate": 0.862821,
+              "negative_non_normal_rate": 0.133786,
+              "verdict_by_true_label": {
+                "NORMAL": {
+                  "NORMAL": 1780,
+                  "UNCERTAIN_REVIEW": 125,
+                  "UNUSUAL_BEHAVIOUR": 121,
+                  "MALICIOUS": 7,
+                  "UNKNOWN_OOD": 30
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 1604,
+                "session_context_inherited": 452,
+                "uncertain_missing_context": 7
+              },
+              "session_context_counts": {
+                "direct": 1604,
+                "inherited_session": 452,
+                "expired_context_uncertain": 1,
+                "missing_context_uncertain": 6
+              },
+              "category_exact_tp": 0
+            }
+          },
+          "perf": {
+            "elapsed_sec": 113.471,
+            "flows_per_sec": 504.1,
+            "latency_p50_ms": 1.8761,
+            "latency_p95_ms": 2.3448,
+            "latency_p99_ms": 6.8607
+          }
+        },
+        "c005": {
+          "subgroups": {
+            "DOS_GOLDENEYE": {
+              "scenario_name": "dos_c005_DOS_GOLDENEYE",
+              "total_flows": 40558,
+              "positive_support": 40558,
+              "negative_support": 0,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 33214,
+              "tp_direct_ml": 27772,
+              "tp_session_inherited": 5442,
+              "fp_resolved": 0,
+              "fn_normal_verdict": 0,
+              "tn_resolved": 0,
+              "tn_direct": 0,
+              "tn_session_inherited": 0,
+              "uncertain_on_positive": 7344,
+              "ood_on_positive": 0,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 0,
+              "ood_on_negative": 0,
+              "unusual_on_negative": 0,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 33214,
+              "conventional_excluded_abstain_count": 7344,
+              "conventional_precision": 1.0,
+              "conventional_recall": 1.0,
+              "conventional_f1": 1.0,
+              "conventional_fpr": null,
+              "operational_fn_total": 7344,
+              "operational_precision": 1.0,
+              "operational_recall": 0.818926,
+              "operational_f1": 0.90045,
+              "operational_fpr": null,
+              "direct_ml_recall": 0.684748,
+              "direct_ml_precision": 1.0,
+              "direct_ml_f1": 0.812879,
+              "session_inherited_share_of_tp": 0.163847,
+              "negative_non_normal_abstain": 0,
+              "negative_exact_normal_rate": null,
+              "negative_non_normal_rate": null,
+              "verdict_by_true_label": {
+                "DOS_DDOS": {
+                  "MALICIOUS": 33214,
+                  "UNCERTAIN_REVIEW": 7344
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 27772,
+                "session_context_inherited": 5442,
+                "uncertain_missing_context": 7344
+              },
+              "session_context_counts": {
+                "direct": 27772,
+                "inherited_session": 5442,
+                "expired_context_uncertain": 7344
+              },
+              "category_exact_tp": 33214
+            },
+            "DOS_SLOWLORIS": {
+              "scenario_name": "dos_c005_DOS_SLOWLORIS",
+              "total_flows": 14580,
+              "positive_support": 14580,
+              "negative_support": 0,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 13210,
+              "tp_direct_ml": 13172,
+              "tp_session_inherited": 38,
+              "fp_resolved": 0,
+              "fn_normal_verdict": 771,
+              "tn_resolved": 0,
+              "tn_direct": 0,
+              "tn_session_inherited": 0,
+              "uncertain_on_positive": 589,
+              "ood_on_positive": 10,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 0,
+              "ood_on_negative": 0,
+              "unusual_on_negative": 0,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 13981,
+              "conventional_excluded_abstain_count": 599,
+              "conventional_precision": 1.0,
+              "conventional_recall": 0.944854,
+              "conventional_f1": 0.971645,
+              "conventional_fpr": null,
+              "operational_fn_total": 1370,
+              "operational_precision": 1.0,
+              "operational_recall": 0.906036,
+              "operational_f1": 0.950702,
+              "operational_fpr": null,
+              "direct_ml_recall": 0.903429,
+              "direct_ml_precision": 1.0,
+              "direct_ml_f1": 0.949265,
+              "session_inherited_share_of_tp": 0.002877,
+              "negative_non_normal_abstain": 0,
+              "negative_exact_normal_rate": null,
+              "negative_non_normal_rate": null,
+              "verdict_by_true_label": {
+                "DOS_DDOS": {
+                  "MALICIOUS": 13210,
+                  "UNCERTAIN_REVIEW": 589,
+                  "UNKNOWN_OOD": 10,
+                  "NORMAL": 771
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 13816,
+                "session_context_inherited": 764
+              },
+              "session_context_counts": {
+                "direct": 13816,
+                "inherited_session": 764
+              },
+              "category_exact_tp": 13195
+            },
+            "NORMAL": {
+              "scenario_name": "dos_c005_NORMAL",
+              "total_flows": 2063,
+              "positive_support": 0,
+              "negative_support": 2063,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 0,
+              "tp_direct_ml": 0,
+              "tp_session_inherited": 0,
+              "fp_resolved": 5,
+              "fn_normal_verdict": 0,
+              "tn_resolved": 1780,
+              "tn_direct": 1398,
+              "tn_session_inherited": 382,
+              "uncertain_on_positive": 0,
+              "ood_on_positive": 0,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 127,
+              "ood_on_negative": 30,
+              "unusual_on_negative": 121,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 1785,
+              "conventional_excluded_abstain_count": 278,
+              "conventional_precision": 0.0,
+              "conventional_recall": null,
+              "conventional_f1": null,
+              "conventional_fpr": 0.002801,
+              "operational_fn_total": 0,
+              "operational_precision": 0.0,
+              "operational_recall": null,
+              "operational_f1": null,
+              "operational_fpr": 0.002424,
+              "direct_ml_recall": null,
+              "direct_ml_precision": 0.0,
+              "direct_ml_f1": null,
+              "session_inherited_share_of_tp": null,
+              "negative_non_normal_abstain": 278,
+              "negative_exact_normal_rate": 0.862821,
+              "negative_non_normal_rate": 0.134755,
+              "verdict_by_true_label": {
+                "NORMAL": {
+                  "NORMAL": 1780,
+                  "UNCERTAIN_REVIEW": 127,
+                  "UNUSUAL_BEHAVIOUR": 121,
+                  "MALICIOUS": 5,
+                  "UNKNOWN_OOD": 30
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 1604,
+                "session_context_inherited": 452,
+                "uncertain_missing_context": 7
+              },
+              "session_context_counts": {
+                "direct": 1604,
+                "inherited_session": 452,
+                "expired_context_uncertain": 1,
+                "missing_context_uncertain": 6
+              },
+              "category_exact_tp": 0
+            }
+          },
+          "perf": {
+            "elapsed_sec": 111.264,
+            "flows_per_sec": 514.1,
+            "latency_p50_ms": 1.8529,
+            "latency_p95_ms": 2.2497,
+            "latency_p99_ms": 6.2747
+          }
+        },
+        "c006": {
+          "subgroups": {
+            "DOS_GOLDENEYE": {
+              "scenario_name": "dos_c006_DOS_GOLDENEYE",
+              "total_flows": 40558,
+              "positive_support": 40558,
+              "negative_support": 0,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 33214,
+              "tp_direct_ml": 27772,
+              "tp_session_inherited": 5442,
+              "fp_resolved": 0,
+              "fn_normal_verdict": 0,
+              "tn_resolved": 0,
+              "tn_direct": 0,
+              "tn_session_inherited": 0,
+              "uncertain_on_positive": 7344,
+              "ood_on_positive": 0,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 0,
+              "ood_on_negative": 0,
+              "unusual_on_negative": 0,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 33214,
+              "conventional_excluded_abstain_count": 7344,
+              "conventional_precision": 1.0,
+              "conventional_recall": 1.0,
+              "conventional_f1": 1.0,
+              "conventional_fpr": null,
+              "operational_fn_total": 7344,
+              "operational_precision": 1.0,
+              "operational_recall": 0.818926,
+              "operational_f1": 0.90045,
+              "operational_fpr": null,
+              "direct_ml_recall": 0.684748,
+              "direct_ml_precision": 1.0,
+              "direct_ml_f1": 0.812879,
+              "session_inherited_share_of_tp": 0.163847,
+              "negative_non_normal_abstain": 0,
+              "negative_exact_normal_rate": null,
+              "negative_non_normal_rate": null,
+              "verdict_by_true_label": {
+                "DOS_DDOS": {
+                  "MALICIOUS": 33214,
+                  "UNCERTAIN_REVIEW": 7344
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 27772,
+                "session_context_inherited": 5442,
+                "uncertain_missing_context": 7344
+              },
+              "session_context_counts": {
+                "direct": 27772,
+                "inherited_session": 5442,
+                "expired_context_uncertain": 7344
+              },
+              "category_exact_tp": 33214
+            },
+            "DOS_SLOWLORIS": {
+              "scenario_name": "dos_c006_DOS_SLOWLORIS",
+              "total_flows": 14580,
+              "positive_support": 14580,
+              "negative_support": 0,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 13211,
+              "tp_direct_ml": 13187,
+              "tp_session_inherited": 24,
+              "fp_resolved": 0,
+              "fn_normal_verdict": 1012,
+              "tn_resolved": 0,
+              "tn_direct": 0,
+              "tn_session_inherited": 0,
+              "uncertain_on_positive": 336,
+              "ood_on_positive": 10,
+              "unusual_on_positive": 11,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 0,
+              "ood_on_negative": 0,
+              "unusual_on_negative": 0,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 14223,
+              "conventional_excluded_abstain_count": 357,
+              "conventional_precision": 1.0,
+              "conventional_recall": 0.928848,
+              "conventional_f1": 0.963112,
+              "conventional_fpr": null,
+              "operational_fn_total": 1369,
+              "operational_precision": 1.0,
+              "operational_recall": 0.906104,
+              "operational_f1": 0.950739,
+              "operational_fpr": null,
+              "direct_ml_recall": 0.904458,
+              "direct_ml_precision": 1.0,
+              "direct_ml_f1": 0.949832,
+              "session_inherited_share_of_tp": 0.001817,
+              "negative_non_normal_abstain": 0,
+              "negative_exact_normal_rate": null,
+              "negative_non_normal_rate": null,
+              "verdict_by_true_label": {
+                "DOS_DDOS": {
+                  "MALICIOUS": 13211,
+                  "UNUSUAL_BEHAVIOUR": 11,
+                  "NORMAL": 1012,
+                  "UNCERTAIN_REVIEW": 336,
+                  "UNKNOWN_OOD": 10
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 13816,
+                "session_context_inherited": 764
+              },
+              "session_context_counts": {
+                "direct": 13816,
+                "inherited_session": 764
+              },
+              "category_exact_tp": 13211
+            },
+            "NORMAL": {
+              "scenario_name": "dos_c006_NORMAL",
+              "total_flows": 2063,
+              "positive_support": 0,
+              "negative_support": 2063,
+              "ood_true_support": 0,
+              "excluded_total": 0,
+              "tp_total": 0,
+              "tp_direct_ml": 0,
+              "tp_session_inherited": 0,
+              "fp_resolved": 5,
+              "fn_normal_verdict": 0,
+              "tn_resolved": 1830,
+              "tn_direct": 1430,
+              "tn_session_inherited": 400,
+              "uncertain_on_positive": 0,
+              "ood_on_positive": 0,
+              "unusual_on_positive": 0,
+              "excluded_on_positive": 0,
+              "uncertain_on_negative": 10,
+              "ood_on_negative": 30,
+              "unusual_on_negative": 188,
+              "excluded_on_negative": 0,
+              "malicious_on_ood_true": 0,
+              "non_malicious_on_ood_true": 0,
+              "conventional_evaluated_count": 1835,
+              "conventional_excluded_abstain_count": 228,
+              "conventional_precision": 0.0,
+              "conventional_recall": null,
+              "conventional_f1": null,
+              "conventional_fpr": 0.002725,
+              "operational_fn_total": 0,
+              "operational_precision": 0.0,
+              "operational_recall": null,
+              "operational_f1": null,
+              "operational_fpr": 0.002424,
+              "direct_ml_recall": null,
+              "direct_ml_precision": 0.0,
+              "direct_ml_f1": null,
+              "session_inherited_share_of_tp": null,
+              "negative_non_normal_abstain": 228,
+              "negative_exact_normal_rate": 0.887058,
+              "negative_non_normal_rate": 0.110519,
+              "verdict_by_true_label": {
+                "NORMAL": {
+                  "NORMAL": 1830,
+                  "UNUSUAL_BEHAVIOUR": 188,
+                  "UNCERTAIN_REVIEW": 10,
+                  "MALICIOUS": 5,
+                  "UNKNOWN_OOD": 30
+                }
+              },
+              "detection_origin_counts": {
+                "direct_ml": 1604,
+                "session_context_inherited": 452,
+                "uncertain_missing_context": 7
+              },
+              "session_context_counts": {
+                "direct": 1604,
+                "inherited_session": 452,
+                "expired_context_uncertain": 1,
+                "missing_context_uncertain": 6
+              },
+              "category_exact_tp": 0
+            }
+          },
+          "perf": {
+            "elapsed_sec": 198.313,
+            "flows_per_sec": 288.44,
+            "latency_p50_ms": 3.3815,
+            "latency_p95_ms": 3.8948,
+            "latency_p99_ms": 8.4186
+          }
+        }
+      }
+    }
+  }
+}

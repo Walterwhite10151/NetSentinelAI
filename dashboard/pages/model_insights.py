@@ -80,6 +80,37 @@ def render_model_insights_page(
     else:
         st.caption("No decision policy threshold metadata loaded (local-baseline-only mode).")
 
+    health = snapshot.pipeline_health if isinstance(snapshot.pipeline_health, dict) else {}
+    sel_dec = health.get("model_selection") or (
+        bundle_metadata.selection_decision if bundle_metadata else None
+    )
+    if isinstance(sel_dec, dict) and sel_dec:
+        st.markdown("#### Adaptive Model Selection Audit (`ModelSelectionPolicy`)")
+        st.caption(
+            f"Policy: `{sel_dec.get('policy_version', 'unknown')}` · "
+            f"Mode: `{sel_dec.get('selection_mode', 'unknown')}` · "
+            f"Selected: `{sel_dec.get('selected_profile_id') or sel_dec.get('selected_bundle_version', 'baseline-only')}` · "
+            f"Deployment: `{sel_dec.get('environment', {}).get('deployment_mode', health.get('deployment_mode', 'endpoint'))}`"
+        )
+        for rs in sel_dec.get("reasons", []) or []:
+            st.markdown(f"- {rs}")
+        evals = sel_dec.get("candidates_evaluated") or []
+        if evals:
+            eval_rows = [
+                {
+                    "Profile": c.get("profile_id"),
+                    "Version": c.get("bundle_version"),
+                    "Eligible": bool(c.get("eligible", False)),
+                    "Calibrated": bool(c.get("all_supervised_calibrated", False)),
+                    "CV Slots": c.get("cv_calibrated_slots"),
+                    "Score": c.get("score"),
+                    "Est RAM (MB)": c.get("estimated_footprint_mb"),
+                    "Threshold": c.get("attack_threshold"),
+                }
+                for c in evals
+            ]
+            st.dataframe(pd.DataFrame(eval_rows), width="stretch", hide_index=True)
+
     col_left, col_right = st.columns(2)
     with col_left:
         st.markdown("#### Calibration Status")

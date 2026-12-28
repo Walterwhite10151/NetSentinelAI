@@ -9,6 +9,7 @@ import numpy as np
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.frozen import FrozenEstimator
 from sklearn.metrics import brier_score_loss
+from sklearn.model_selection import StratifiedKFold
 
 from detection.model_manager import (
     _align_multiclass_probs,
@@ -301,7 +302,10 @@ def fit_calibrated_classifier(
         )
         return base_estimator
 
-    calibrated = CalibratedClassifierCV(estimator=base_estimator, method=method, cv=safe_cv)
+    # Shuffle CV folds deterministically so chronologically ordered capture datasets
+    # do not distort out-of-fold base class priors during Platt/isotonic calibration.
+    cv_splitter = StratifiedKFold(n_splits=safe_cv, shuffle=True, random_state=42)
+    calibrated = CalibratedClassifierCV(estimator=base_estimator, method=method, cv=cv_splitter)
     calibrated.fit(X_arr, y_arr, **fit_kwargs)
     _attach_calibration_metadata(
         calibrated,

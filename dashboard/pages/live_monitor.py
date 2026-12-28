@@ -28,6 +28,24 @@ def render_live_monitor_page(state: DashboardState) -> None:
         if state.capture_state == "error" and state.capture_error:
             st.error(f"**Live Capture Error** — {state.capture_error}")
         cm = state.collector_metrics
+        dep_mode = str(cm.get("deployment_mode") or "endpoint")
+        topo = str(cm.get("capture_topology") or "local_nic")
+        promisc = bool(cm.get("promiscuous", False))
+        if dep_mode == "network_sensor":
+            st.info(
+                f"**Network Sensor NIDS Mode** (`topology={topo}`, `promiscuous={promisc}`): "
+                "Designed for SPAN/mirror port or inline network TAP capture. Standard non-SPAN client NICs observe only host-visible traffic."
+            )
+        else:
+            st.caption(
+                f"**Endpoint NIDS Mode** (`topology={topo}`, `promiscuous={promisc}`): "
+                "Passively monitors traffic visible on the selected local host NIC (ordinary client Wi-Fi cannot observe other stations' unicast LAN traffic without monitor/SPAN)."
+            )
+        if cm.get("rsc_coalescing_detected"):
+            st.warning(
+                f"**NIC Segment Coalescing Observed** — {int(cm.get('rsc_coalesced_packets', 0))} captured packet(s) exceeded 1514 bytes "
+                f"(L3 IP lengths reflecting Windows RSC / LRO coalescing). Feature engineering and OOD/uncalibrated guards handle this safely without active probing."
+            )
         c1, c2, c3, c4 = st.columns(4)
         with c1:
             cap_accent = SOC_COLORS["green"] if state.capture_state == "running" else (

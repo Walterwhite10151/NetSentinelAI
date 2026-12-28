@@ -125,6 +125,43 @@ def main() -> None:
             if chosen_prof != (service.selected_model_profile or "auto"):
                 service.set_model_profile(chosen_prof, reload_pipeline=True)
 
+            st.divider()
+            st.caption("Deployment Architecture (Endpoint vs Sensor)")
+            dep_opts = ["endpoint", "network_sensor"]
+            dep_idx = dep_opts.index(service.deployment_mode) if service.deployment_mode in dep_opts else 0
+            chosen_dep = st.selectbox(
+                "Deployment Mode",
+                options=dep_opts,
+                index=dep_idx,
+                format_func=lambda m: "Endpoint NIDS (Local Host)" if m == "endpoint" else "Network Sensor (SPAN / TAP)",
+                key="live_deployment_mode",
+            )
+            topo_opts = ["local_nic", "span_mirror", "network_tap"]
+            topo_idx = topo_opts.index(service.capture_topology) if service.capture_topology in topo_opts else 0
+            chosen_topo = st.selectbox(
+                "Capture Topology",
+                options=topo_opts,
+                index=topo_idx,
+                key="live_capture_topology",
+            )
+            chosen_promisc = st.checkbox(
+                "Promiscuous Capture",
+                value=service.promiscuous,
+                key="live_promiscuous",
+                help="Required for SPAN/mirror/TAP network sensor capture; subject to OS & NIC driver support.",
+            )
+            if (
+                chosen_dep != service.deployment_mode
+                or chosen_topo != service.capture_topology
+                or chosen_promisc != service.promiscuous
+            ):
+                service.set_deployment_mode(
+                    chosen_dep,  # type: ignore[arg-type]
+                    capture_topology=chosen_topo,
+                    promiscuous=chosen_promisc,
+                    reload_pipeline=True,
+                )
+
         if st.button("Refresh Telemetry", use_container_width=True):
             st.rerun()
 
